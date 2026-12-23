@@ -306,6 +306,7 @@ export function createMcpServer(cfg: RuntimeConfig, requestApproval: ApprovalFn)
               HOME: process.env.HOME,
               NODE_ENV: process.env.NODE_ENV ?? "development",
               CI: "true",
+              ...(process.env.SSH_AUTH_SOCK ? { SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK } : {}),
             };
 
       if (cfg.mode === "review") {
