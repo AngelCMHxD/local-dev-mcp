@@ -1,0 +1,264 @@
+import crypto from "node:crypto";
+import fsSync from "node:fs";
+import type { Express, NextFunction, Request, Response } from "express";
+import {
+  TOKEN_STORE_PATH,
+  type AuthCodeEntry,
+  type PersistedAuthState,
+  type RegisteredClient,
+  type SessionToken,
+} from "./types.ts";
+
+export function asString(val: unknown): string | undefined {
+  return typeof val === "string" ? val : undefined;
+}
+
+export function safeEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+}
+
+export function sha256Base64Url(input: string): string {
+  return crypto.createHash("sha256").update(input).digest("base64url");
+}
+
+export function isValidRedirectUri(uri: unknown): uri is string {
+  if (typeof uri !== "string") return false;
+  try {
+    return new URL(uri).protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+export class AuthStore {
+  public bootPairingCode: string | null = null;
+  public readonly clients = new Map<string, RegisteredClient>();
+  public readonly authCodes = new Map<string, AuthCodeEntry>();
+  public readonly sessions = new Map<string, SessionToken>();
+
+  constructor(private readonly storePath = TOKEN_STORE_PATH) {}
+
+  load(): void {
+    if (!fsSync.existsSync(this.storePath)) return;
+    try {
+      const raw = JSON.parse(fsSync.readFileSync(this.storePath, "utf8")) as PersistedAuthState;
+      for (const [k, v] of Object.entries(raw.clients ?? {})) this.clients.set(k, v);
+      for (const s of raw.sessions ?? []) this.sessions.set(s.id, s);
+    } catch (err) {
+      console.warn("Warning: could not parse .mcp-tokens.json, starting fresh.", err);
+    }
+  }
+
+  save(): void {
+    const data: PersistedAuthState = {
+      clients: Object.fromEntries(this.clients.entries()),
+      sessions: [...this.sessions.values()],
+    };
+    fsSync.writeFileSync(this.storePath, JSON.stringify(data, null, 2), { mode: 0o600 });
+  }
+
+  mintPairingCode(): string {
+    this.bootPairingCode = crypto.randomBytes(18).toString("base64url");
+    return this.bootPairingCode;
+  }
+
+  findSessionByAccessToken(token: string): SessionToken | undefined {
+    for (const s of this.sessions.values()) {
+      if (s.access_token === token) return s;
+    }
+    return undefined;
+  }
+
+  findSessionByRefreshToken(token: string): SessionToken | undefined {
+    for (const s of this.sessions.values()) {
+      if (s.refresh_token === token) return s;
+    }
+    return undefined;
+  }
+
+  issueSessionTokens(client_id: string, existingSessionId?: string) {
+    const access_token = crypto.randomBytes(32).toString("base64url");
+    const refresh_token = crypto.randomBytes(32).toString("base64url");
+    const expires_in = 3600;
+    const now = new Date().toISOString();
+    const id = existingSessionId ?? `sess_${crypto.randomBytes(4).toString("hex")}`;
+    const prev = existingSessionId ? this.sessions.get(existingSessionId) : undefined;
+
+    this.sessions.set(id, {
+      id,
+      client_id,
+      access_token,
+      refresh_token,
+      expMs: Date.now() + expires_in * 1000,
+      createdAt: prev?.createdAt ?? now,
+      lastUsedAt: now,
+    });
+    this.save();
+    return { access_token, refresh_token, token_type: "Bearer", expires_in };
+  }
+}
+
+export function registerOAuthRoutes(app: Express, publicUrl: string, store: AuthStore): void {
+  const protectedResourceMetadata = {
+    resource: `${publicUrl}/mcp`,
+    authorization_servers: [publicUrl],
+    scopes_supported: ["mcp"],
+    bearer_methods_supported: ["header"],
+  };
+
+  app.get("/.well-known/oauth-protected-resource", (_req, res) => res.json(protectedResourceMetadata));
+  app.get("/.well-known/oauth-protected-resource/mcp", (_req, res) => res.json(protectedResourceMetadata));
+  app.get("/.well-known/oauth-authorization-server", (_req, res) => {
+    res.json({
+      issuer: publicUrl,
+      authorization_endpoint: `${publicUrl}/authorize`,
+      token_endpoint: `${publicUrl}/token`,
+      registration_endpoint: `${publicUrl}/register`,
+      response_types_supported: ["code"],
+      grant_types_supported: ["authorization_code", "refresh_token"],
+      code_challenge_methods_supported: ["S256"],
+      token_endpoint_auth_methods_supported: ["none", "client_secret_post"],
+      authorization_response_iss_parameter_supported: true,
+    });
+  });
+
+  app.post("/register", (req: Request, res: Response) => {
+    const rawUris: unknown = req.body?.redirect_uris;
+    const redirect_uris = Array.isArray(rawUris) ? rawUris.filter(isValidRedirectUri) : [];
+    if (!redirect_uris.length) {
+      res.status(400).json({ error: "invalid_client_metadata" });
+      return;
+    }
+    const client_id = `mcp_${crypto.randomBytes(12).toString("hex")}`;
+    store.clients.set(client_id, { redirect_uris });
+    store.save();
+    res.status(201).json({
+      client_id,
+      redirect_uris,
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+      token_endpoint_auth_method: "none",
+    });
+  });
+
+  app.get("/authorize", (req: Request, res: Response) => {
+    const client_id = asString(req.query.client_id);
+    const redirect_uri = asString(req.query.redirect_uri);
+    const state = asString(req.query.state) ?? "";
+    const code_challenge = asString(req.query.code_challenge);
+    const code_challenge_method = asString(req.query.code_challenge_method);
+
+    if (!client_id || !isValidRedirectUri(redirect_uri) || !code_challenge || code_challenge_method !== "S256") {
+      res.status(400).send("Missing or invalid OAuth 2.1 / PKCE (S256) parameters.");
+      return;
+    }
+    if (!store.bootPairingCode) {
+      res.status(403).send("No active pairing code. Restart the server to mint a new one.");
+      return;
+    }
+
+    const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+    res.type("html").send(`<!doctype html>
+<html><body style="font-family:system-ui;max-width:420px;margin:4rem auto;padding:1rem">
+  <h2>Approve Local MCP Connection</h2>
+  <p>Redirecting to: <code>${esc(new URL(redirect_uri).hostname)}</code></p>
+  <form method="POST" action="/authorize">
+    <input type="hidden" name="client_id" value="${esc(client_id)}" />
+    <input type="hidden" name="redirect_uri" value="${esc(redirect_uri)}" />
+    <input type="hidden" name="state" value="${esc(state)}" />
+    <input type="hidden" name="code_challenge" value="${esc(code_challenge)}" />
+    <label>Boot Pairing Code (from your terminal):<br/>
+      <input name="pairing_code" type="password" autocomplete="off" required style="width:100%;padding:8px;margin:8px 0" />
+    </label>
+    <button type="submit" style="padding:8px 16px">Approve</button>
+  </form>
+</body></html>`);
+  });
+
+  app.post("/authorize", (req: Request, res: Response) => {
+    const client_id = asString(req.body?.client_id);
+    const redirect_uri = asString(req.body?.redirect_uri);
+    const state = asString(req.body?.state);
+    const code_challenge = asString(req.body?.code_challenge);
+    const pairing_code = asString(req.body?.pairing_code) ?? "";
+
+    if (!client_id || !isValidRedirectUri(redirect_uri) || !code_challenge) {
+      res.status(400).send("Invalid OAuth parameters.");
+      return;
+    }
+    if (!store.bootPairingCode || !safeEqual(pairing_code, store.bootPairingCode)) {
+      res.status(403).send("Invalid or already-used pairing code.");
+      return;
+    }
+
+    store.bootPairingCode = null;
+    const code = crypto.randomBytes(24).toString("base64url");
+    store.authCodes.set(code, { client_id, redirect_uri, code_challenge, expMs: Date.now() + 120_000 });
+
+    const redirect = new URL(redirect_uri);
+    redirect.searchParams.set("code", code);
+    redirect.searchParams.set("iss", publicUrl);
+    if (state) redirect.searchParams.set("state", state);
+    res.redirect(302, redirect.toString());
+  });
+
+  app.post("/token", (req: Request, res: Response) => {
+    const grant_type = asString(req.body?.grant_type);
+    const code = asString(req.body?.code);
+    const code_verifier = asString(req.body?.code_verifier);
+    const redirect_uri = asString(req.body?.redirect_uri);
+    const refresh_token = asString(req.body?.refresh_token);
+
+    if (grant_type === "authorization_code") {
+      const entry = code ? store.authCodes.get(code) : undefined;
+      if (code) store.authCodes.delete(code);
+      if (
+        !entry ||
+        entry.expMs < Date.now() ||
+        entry.redirect_uri !== redirect_uri ||
+        !code_verifier ||
+        !safeEqual(sha256Base64Url(code_verifier), entry.code_challenge)
+      ) {
+        res.status(400).json({ error: "invalid_grant" });
+        return;
+      }
+      res.json(store.issueSessionTokens(entry.client_id));
+      return;
+    }
+
+    if (grant_type === "refresh_token") {
+      const session = refresh_token ? store.findSessionByRefreshToken(refresh_token) : undefined;
+      if (!session) {
+        res.status(400).json({ error: "invalid_grant" });
+        return;
+      }
+      res.json(store.issueSessionTokens(session.client_id, session.id));
+      return;
+    }
+
+    res.status(400).json({ error: "unsupported_grant_type" });
+  });
+}
+
+export function createBearerAuthMiddleware(publicUrl: string, store: AuthStore) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const auth = req.headers.authorization ?? "";
+    const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+    const session = token ? store.findSessionByAccessToken(token) : undefined;
+
+    if (!session || session.expMs <= Date.now()) {
+      res
+        .status(401)
+        .set(
+          "WWW-Authenticate",
+          `Bearer resource_metadata="${publicUrl}/.well-known/oauth-protected-resource/mcp", scope="mcp"`
+        )
+        .json({ error: "unauthorized" });
+      return;
+    }
+    session.lastUsedAt = new Date().toISOString();
+    next();
+  };
+}

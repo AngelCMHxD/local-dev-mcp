@@ -1,0 +1,73 @@
+import * as p from "@clack/prompts";
+import { NodeStreamableHTTPServerTransport } from "@modelcontextprotocol/node";
+import express, { type Request, type Response } from "express";
+import { AuthStore, createBearerAuthMiddleware, registerOAuthRoutes } from "./auth.ts";
+import { createMcpServer } from "./tools.ts";
+import { createTerminalApprovalGate, runBootSetup } from "./tui.ts";
+
+async function main() {
+  const store = new AuthStore();
+  const cfg = await runBootSetup(store);
+  const requestApproval = createTerminalApprovalGate(cfg);
+
+  const app = express();
+  app.disable("x-powered-by");
+  app.use(express.json({ limit: "512kb" }));
+  app.use(express.urlencoded({ extended: false }));
+
+  registerOAuthRoutes(app, cfg.publicUrl, store);
+  const requireBearerAuth = createBearerAuthMiddleware(cfg.publicUrl, store);
+
+  app.post("/mcp", requireBearerAuth, async (req: Request, res: Response) => {
+    const server = createMcpServer(cfg, requestApproval);
+    const transport = new NodeStreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+    res.on("close", () => {
+      transport.close();
+      server.close();
+    });
+    try {
+      await server.connect(transport);
+      await transport.handleRequest(req, res, req.body);
+    } catch (err) {
+      console.error("MCP request error:", err);
+      if (!res.headersSent) {
+        res.status(500).json({ jsonrpc: "2.0", error: { code: -32603, message: "Internal error" }, id: null });
+      }
+    }
+  });
+
+  app.get("/mcp", (_req, res) => {
+    res.status(405).json({ error: "Method Not Allowed" });
+  });
+  app.delete("/mcp", (_req, res) => {
+    res.status(405).json({ error: "Method Not Allowed" });
+  });
+
+  app.listen(cfg.port, "127.0.0.1", () => {
+    const wsList = [...cfg.workspaces.entries()]
+      .map(([k, v]) => `  ${k}${k === cfg.defaultWorkspace ? " (default)" : ""}: ${v}`)
+      .join("\n");
+
+    const lines = [
+      `Endpoint:   http://127.0.0.1:${cfg.port}/mcp`,
+      `Public URL: ${cfg.publicUrl}/mcp`,
+      `Mode:       ${cfg.mode.toUpperCase()}`,
+      `Sessions:   ${store.sessions.size} active`,
+      `Workspaces:\n${wsList}`,
+    ];
+    if (store.bootPairingCode) lines.push(`\nOne-time OAuth Pairing Code:\n  ${store.bootPairingCode}`);
+    if (cfg.mode === "full") lines.push(`\n⚠ WARNING: FULL UNRESTRICTED ACCESS ENABLED`);
+
+    if (cfg.headless) {
+      console.log(lines.join("\n"));
+    } else {
+      p.note(lines.join("\n"), "Server Running");
+      p.outro("Ready for connections (Ctrl+C to stop).");
+    }
+  });
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
