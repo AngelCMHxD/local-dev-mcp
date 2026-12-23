@@ -2,6 +2,8 @@
 
 A local Model Context Protocol (MCP) server that gives any Streamable HTTP MCP client controlled access to your local workspaces and terminal. Initially made for use with [Gemini Web](https://gemini.google.com).
 
+> Disclaimer: so like, this was vibecoded for personal use, and may have some security gaps...? don't treat workspace isolation as a sandbox under any circumstances! and overall, use at your own risk. it should probably be pretty safe/ok for personal use though.
+
 ## Features
 
 - **Self-hosted OAuth 2.1:** Uses a single-use pairing code printed in your terminal on boot.
