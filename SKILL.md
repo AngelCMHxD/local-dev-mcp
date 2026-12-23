@@ -26,7 +26,7 @@ Follow this workflow whenever modifying or inspecting local codebases through th
 - If a tool call or command is denied by the user (in `review` mode) or blocked by the allowlist (in `auto` mode), do **not** retry it blindly—state what was blocked and either ask the user to run it manually or propose a safer alternative.
 
 ## 4. Keep Responses Concise
-- Do not paste entire file contents back into chat when the changes are already written to disk.
+- Do not paste entire file contents back into chat when the changes are already written to disk. Don't write diffs or files onto chat unless the user asks for them.
 - Summarize:
   1. Which files were created, edited, moved, or deleted.
   2. Verification results (typecheck, linter, test pass/fail counts).
