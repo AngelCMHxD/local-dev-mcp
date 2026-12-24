@@ -23,6 +23,7 @@ import {
 import { createMcpServer } from "../src/tools.ts";
 import { computeCompactDiff, formatDiffForTerminal, formatDiffStats } from "../src/diff.ts";
 import { isRipgrepAvailable, searchWithRipgrep } from "../src/ripgrep.ts";
+import { extractCloudflaredUrl, parseTunnelProvider } from "../src/tunnel.ts";
 import type { CommandPreset, PermissionMode, RuntimeConfig } from "../src/types.ts";
 
 async function createTestClient(cfg: RuntimeConfig) {
@@ -714,5 +715,21 @@ describe("ripgrep search backend", () => {
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("tunnel helpers", () => {
+  test("parseTunnelProvider accepts tailscale/cloudflared and rejects unknown values", () => {
+    expect(parseTunnelProvider(undefined)).toBeUndefined();
+    expect(parseTunnelProvider("")).toBeUndefined();
+    expect(parseTunnelProvider("tailscale")).toBe("tailscale");
+    expect(parseTunnelProvider("CLOUDFLARED")).toBe("cloudflared");
+    expect(() => parseTunnelProvider("ngrok")).toThrow("Invalid tunnel provider");
+  });
+
+  test("extractCloudflaredUrl extracts trycloudflare URL from log output", () => {
+    const sample = "INF +---------------------------------------+\nINF |  https://cool-breeze-1234.trycloudflare.com  |\n";
+    expect(extractCloudflaredUrl(sample)).toBe("https://cool-breeze-1234.trycloudflare.com");
+    expect(extractCloudflaredUrl("no url here")).toBeNull();
   });
 });

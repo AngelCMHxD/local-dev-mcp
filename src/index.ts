@@ -13,6 +13,7 @@ async function main() {
 
   const cleanup = () => {
     hotkeys.dispose();
+    cfg.tunnel?.stop();
   };
   process.on("exit", cleanup);
   process.on("SIGINT", () => {
@@ -77,7 +78,7 @@ async function main() {
 
     const lines = [
       `Endpoint:   http://127.0.0.1:${cfg.port}/mcp`,
-      `Public URL: ${cfg.publicUrl}/mcp`,
+      `Public URL: ${cfg.publicUrl}/mcp${cfg.tunnel ? ` (${cfg.tunnel.provider})` : ""}`,
       `Mode:       ${cfg.mode.toUpperCase()}`,
       `Sessions:   ${store.sessions.size} active`,
       `Options:    ${optParts.join(", ")}`,
@@ -88,6 +89,7 @@ async function main() {
 
     if (cfg.headless) {
       console.log(lines.join("\n"));
+      setInterval(() => {}, 60_000);
     } else {
       p.note(lines.join("\n"), "Server Running");
       const hint = process.stdin.isTTY ? " (press 'v' to toggle verbose logs & diffs, Ctrl+C to stop)." : " (Ctrl+C to stop).";

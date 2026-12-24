@@ -2,6 +2,7 @@ import path from "node:path";
 
 export type PermissionMode = "review" | "auto" | "turbo" | "full";
 export type CommandPreset = "git-read" | "git-write" | "pkg-run" | "pkg-install" | "linters";
+export type TunnelProvider = "tailscale" | "cloudflared";
 
 export interface RegisteredClient {
   redirect_uris: string[];
@@ -53,6 +54,7 @@ export interface SavedConfig {
   compactOutput?: boolean;
   activityLog?: boolean;
   verboseLog?: boolean;
+  tunnel?: TunnelProvider;
   disabledTools?: string[];
 }
 
@@ -65,6 +67,7 @@ export interface RuntimeConfig extends OptimizationConfig {
   presets: Set<CommandPreset>;
   browserPrompts: boolean;
   headless: boolean;
+  tunnel?: { provider: TunnelProvider; stop: () => void };
 }
 
 export interface ExecError extends Error {

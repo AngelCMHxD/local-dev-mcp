@@ -8,6 +8,7 @@ import {
   resolveOptimizationConfig,
   saveConfig,
 } from "./config.ts";
+import { parseTunnelProvider, startTunnel, type TunnelHandle } from "./tunnel.ts";
 import {
   APPROVAL_TIMEOUT_MS,
   type ApprovalFn,
@@ -31,6 +32,7 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
   const headless = Boolean(flags.yes || process.env.MCP_HEADLESS === "1");
   const browserPrompts = Boolean(flags.browserPrompts || process.env.MCP_BROWSER_PROMPTS === "1");
   const port = Number(flags.port ?? process.env.PORT ?? saved.port ?? 3456);
+  const tunnelProvider = parseTunnelProvider(flags.tunnel ?? process.env.MCP_TUNNEL ?? saved.tunnel);
 
   store.load();
   if (flags.revokeAll) {
@@ -40,9 +42,17 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
 
   // --- Headless / Programmatic Boot ---
   if (headless) {
-    const publicUrl = String(flags.url ?? process.env.PUBLIC_URL ?? saved.publicUrl ?? "").replace(/\/+$/, "");
+    let tunnel: TunnelHandle | undefined;
+    let publicUrl = String(flags.url ?? process.env.PUBLIC_URL ?? "").replace(/\/+$/, "");
+    if (!publicUrl && tunnelProvider) {
+      tunnel = await startTunnel(tunnelProvider, port);
+      publicUrl = tunnel.url;
+    }
     if (!publicUrl) {
-      console.error("Headless mode requires PUBLIC_URL, --url=https://..., or saved .mcp-config.json");
+      publicUrl = String(saved.publicUrl ?? "").replace(/\/+$/, "");
+    }
+    if (!publicUrl) {
+      console.error("Headless mode requires PUBLIC_URL, --url=https://..., --tunnel=tailscale|cloudflared, or saved .mcp-config.json");
       process.exit(1);
     }
     const rawWorkspaces = String(
@@ -79,6 +89,7 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
       presets,
       browserPrompts,
       headless: true,
+      ...(tunnel ? { tunnel: { provider: tunnel.provider, stop: tunnel.stop } } : {}),
       ...opt,
     };
   }
@@ -106,22 +117,37 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
     }
   }
 
-  // 2. Public Tunnel URL
-  const publicUrl = abortIfCancelled(
-    await p.text({
-      message: "Public HTTPS tunnel URL (e.g. from cloudflared or tailscale funnel):",
-      initialValue: String(flags.url ?? process.env.PUBLIC_URL ?? saved.publicUrl ?? ""),
-      placeholder: "https://mcp.yourdomain.com",
-      validate(v) {
-        try {
-          const u = new URL(v ?? "");
-          if (u.protocol !== "https:") return "Must be an https:// URL";
-        } catch {
-          return "Enter a valid https:// URL";
-        }
-      },
-    })
-  ).replace(/\/+$/, "");
+  // 2. Public Tunnel URL (or automatic --tunnel launcher)
+  let tunnel: TunnelHandle | undefined;
+  let publicUrl: string;
+  if (tunnelProvider && !flags.url) {
+    const spinner = p.spinner();
+    spinner.start(`Starting ${tunnelProvider} tunnel on port ${port}...`);
+    try {
+      tunnel = await startTunnel(tunnelProvider, port);
+      publicUrl = tunnel.url;
+      spinner.stop(`Tunnel ready: ${publicUrl}`);
+    } catch (err) {
+      spinner.stop(`Failed to start ${tunnelProvider} tunnel.`);
+      throw err;
+    }
+  } else {
+    publicUrl = abortIfCancelled(
+      await p.text({
+        message: "Public HTTPS tunnel URL (e.g. from cloudflared or tailscale funnel):",
+        initialValue: String(flags.url ?? process.env.PUBLIC_URL ?? saved.publicUrl ?? ""),
+        placeholder: "https://mcp.yourdomain.com",
+        validate(v) {
+          try {
+            const u = new URL(v ?? "");
+            if (u.protocol !== "https:") return "Must be an https:// URL";
+          } catch {
+            return "Enter a valid https:// URL";
+          }
+        },
+      })
+    ).replace(/\/+$/, "");
+  }
 
   // 3. Workspaces
   const rawWorkspaces = abortIfCancelled(
@@ -223,6 +249,7 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
     compactOutput: opt.compactOutput,
     activityLog: opt.activityLog,
     verboseLog: opt.verboseLog,
+    ...(flags.tunnel !== undefined || process.env.MCP_TUNNEL ? { tunnel: tunnelProvider } : {}),
     ...(opt.disabledTools.size > 0 ? { disabledTools: [...opt.disabledTools] } : {}),
   });
 
@@ -250,6 +277,7 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
     presets,
     browserPrompts,
     headless: false,
+    ...(tunnel ? { tunnel: { provider: tunnel.provider, stop: tunnel.stop } } : {}),
     ...opt,
   };
 }

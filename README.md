@@ -100,6 +100,7 @@ All permission checks are enforced locally by the server (Gemini Web browser pro
 | :--- | :--- |
 | `-y`, `--yes` | Skip interactive prompts (headless mode). |
 | `--url=<https://...>` | Public HTTPS base URL of your tunnel. |
+| `--tunnel=<provider>` | Auto-start a tunnel and detect its HTTPS URL (`tailscale` or `cloudflared`). |
 | `--workspaces=<spec>` | Comma-separated `name=/path` pairs or plain paths. |
 | `--mode=<mode>` | `review`, `auto`, `turbo`, or `full`. |
 | `--port=<number>` | Local loopback port (default: `3456`). |
@@ -120,6 +121,7 @@ All permission checks are enforced locally by the server (Gemini Web browser pro
 Bun automatically loads `.env` files in the project root:
 
 - `PUBLIC_URL` — Public HTTPS tunnel URL.
+- `MCP_TUNNEL` — Auto-start tunnel provider (`tailscale` or `cloudflared`).
 - `WORKSPACE_ROOTS` (or `WORKSPACE_ROOT`) — Comma-separated workspace roots (e.g., `web=/path/to/web,api=/path/to/api`).
 - `PORT` — Local port (default: `3456`).
 - `MCP_MODE` — `review`, `auto`, `turbo`, or `full`.
@@ -146,10 +148,13 @@ Bun automatically loads `.env` files in the project root:
 │   ├── index.ts       # Express server & Streamable HTTP /mcp endpoint
 │   ├── auth.ts        # AuthStore (.mcp-tokens.json), OAuth 2.1 routes & Bearer middleware
 │   ├── config.ts      # CLI flag parsing, workspace loader & .mcp-config.json persistence
+│   ├── diff.ts        # Zero-dependency compact diff formatter for verbose logs & approvals
 │   ├── jail.ts        # Multi-workspace path/symlink jail & command preset validator
 │   ├── optimize.ts    # Output cleanup, head+tail truncation, .gitignore/glob matchers & safeEnv
+│   ├── ripgrep.ts     # Optional ripgrep fast-path for search_files (falls back to JS walker)
 │   ├── tools.ts       # MCP tool registrations & terminal activity logger
-│   ├── tui.ts         # Interactive boot setup & serialized terminal approval gate
+│   ├── tui.ts         # Interactive boot setup, live hotkeys & serialized approval gate
+│   └── tunnel.ts      # Integrated Tailscale Funnel & cloudflared tunnel launcher
 │   └── types.ts       # Shared types & constants
 └── tests/
     └── mcp.test.ts    # Unit & MCP integration tests (jail, presets, auth, optimizations)
