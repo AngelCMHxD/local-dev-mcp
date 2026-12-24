@@ -222,6 +222,7 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
     stripAnsi: opt.stripAnsi,
     compactOutput: opt.compactOutput,
     activityLog: opt.activityLog,
+    verboseLog: opt.verboseLog,
     ...(opt.disabledTools.size > 0 ? { disabledTools: [...opt.disabledTools] } : {}),
   });
 
@@ -253,11 +254,86 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
   };
 }
 
-export function createTerminalApprovalGate(cfg: RuntimeConfig): ApprovalFn {
+export interface HotkeyController {
+  pause: () => void;
+  resume: () => void;
+  dispose: () => void;
+}
+
+export function attachRuntimeHotkeys(cfg: RuntimeConfig): HotkeyController {
+  if (cfg.headless || !process.stdin.isTTY) {
+    return { pause: () => {}, resume: () => {}, dispose: () => {} };
+  }
+
+  let paused = false;
+  let disposed = false;
+
+  const onData = (chunk: Buffer) => {
+    const key = chunk.toString("utf8");
+    if (key === "\u0003") {
+      dispose();
+      process.emit("SIGINT");
+      return;
+    }
+    if (key === "v" || key === "V") {
+      cfg.verboseLog = !cfg.verboseLog;
+      const isTty = Boolean(process.stdout.isTTY);
+      const state = cfg.verboseLog ? "ON" : "OFF";
+      const msg = isTty
+        ? `\x1b[2m[verbose log: ${state}]\x1b[0m`
+        : `[verbose log: ${state}]`;
+      console.log(msg);
+    }
+  };
+
+  const applyRaw = (enable: boolean) => {
+    if (!process.stdin.isTTY) return;
+    try {
+      process.stdin.setRawMode(enable);
+    } catch {
+      // ignore if terminal does not support raw mode
+    }
+  };
+
+  const start = () => {
+    process.stdin.on("data", onData);
+    process.stdin.resume();
+    applyRaw(true);
+  };
+
+  const pause = () => {
+    if (disposed || paused) return;
+    paused = true;
+    process.stdin.off("data", onData);
+    applyRaw(false);
+  };
+
+  const resume = () => {
+    if (disposed || !paused) return;
+    paused = false;
+    start();
+  };
+
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    process.stdin.off("data", onData);
+    applyRaw(false);
+    process.stdin.pause();
+  };
+
+  start();
+  return { pause, resume, dispose };
+}
+
+export function createTerminalApprovalGate(
+  cfg: RuntimeConfig,
+  hotkeys?: Pick<HotkeyController, "pause" | "resume">
+): ApprovalFn {
   const sessionAlwaysAllowed = new Set<string>();
   let approvalQueue: Promise<void> = Promise.resolve();
 
-  return async (actionKey: string, summary: string): Promise<boolean> => {
+  return async (actionKey: string, summary: string, detail?: string): Promise<boolean> => {
     if (sessionAlwaysAllowed.has(actionKey)) return true;
     if (cfg.headless) return false;
 
@@ -267,28 +343,45 @@ export function createTerminalApprovalGate(cfg: RuntimeConfig): ApprovalFn {
         granted = true;
         return;
       }
+      hotkeys?.pause();
       const signal = AbortSignal.timeout(APPROVAL_TIMEOUT_MS);
+      let showDetail = Boolean(detail && cfg.verboseLog);
       try {
-        const choice = await p.selectKey({
-          message: `[Approval needed · 45s timeout] ${summary}`,
-          signal,
-          options: [
+        while (true) {
+          if (showDetail && detail) {
+            console.log(detail);
+          }
+          const options = [
             { value: "y", label: "Allow once" },
             { value: "a", label: `Always allow "${actionKey}" this session` },
+            ...(detail ? [{ value: "d", label: showDetail ? "Hide diff/details" : "Show diff/details" }] : []),
             { value: "n", label: "Deny" },
-          ],
-        });
-        if (p.isCancel(choice) || choice === "n") {
-          granted = false;
-        } else if (choice === "a") {
-          sessionAlwaysAllowed.add(actionKey);
-          granted = true;
-        } else {
-          granted = true;
+          ];
+          const choice = await p.selectKey({
+            message: `[Approval needed · 45s timeout] ${summary}`,
+            signal,
+            options,
+          });
+          if (p.isCancel(choice) || choice === "n") {
+            granted = false;
+            break;
+          } else if (choice === "d" && detail) {
+            showDetail = !showDetail;
+            continue;
+          } else if (choice === "a") {
+            sessionAlwaysAllowed.add(actionKey);
+            granted = true;
+            break;
+          } else {
+            granted = true;
+            break;
+          }
         }
       } catch {
         p.log.warn(`Approval timed out (45s) — denied: ${summary}`);
         granted = false;
+      } finally {
+        hotkeys?.resume();
       }
     };
 

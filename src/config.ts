@@ -97,6 +97,12 @@ export function resolveOptimizationConfig(
     saved.activityLog ??
     true;
 
+  const verboseLog =
+    parseBoolValue(flags.verbose) ??
+    parseBoolValue(env.MCP_VERBOSE) ??
+    saved.verboseLog ??
+    false;
+
   const disabledList =
     parseCsvStrings(flags["disable-tools"]) ??
     parseCsvStrings(env.MCP_DISABLE_TOOLS) ??
@@ -110,6 +116,7 @@ export function resolveOptimizationConfig(
     stripAnsi,
     compactOutput,
     activityLog,
+    verboseLog,
     disabledTools: new Set(disabledList),
   };
 }

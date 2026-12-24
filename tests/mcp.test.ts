@@ -21,6 +21,7 @@ import {
   truncateText,
 } from "../src/optimize.ts";
 import { createMcpServer } from "../src/tools.ts";
+import { computeCompactDiff, formatDiffForTerminal, formatDiffStats } from "../src/diff.ts";
 import type { CommandPreset, PermissionMode, RuntimeConfig } from "../src/types.ts";
 
 async function createTestClient(cfg: RuntimeConfig) {
@@ -429,6 +430,7 @@ describe("MCP tools optimizations", () => {
     stripAnsi: true,
     compactOutput: true,
     activityLog: false,
+    verboseLog: false,
     disabledTools: new Set(),
     ...overrides,
   });
@@ -615,5 +617,41 @@ describe("MCP tools optimizations", () => {
     const occurrences = text.split("BOOM_UNIQUE_ERR").length - 1;
     expect(occurrences).toBe(1);
     await client.close();
+  });
+});
+
+describe("diff preview & verbose log config", () => {
+  test("computeCompactDiff tracks additions, removals, and context lines", () => {
+    const before = ["line1", "line2", "old", "line4", "line5", "line6", "line7", "line8"].join("\n");
+    const after = ["line1", "line2", "new1", "new2", "line4", "line5", "line6", "line7", "line8"].join("\n");
+    const diff = computeCompactDiff(before, after, 1);
+    expect(diff.added).toBe(2);
+    expect(diff.removed).toBe(1);
+    expect(formatDiffStats(diff)).toBe("+2 -1");
+    expect(diff.lines).toEqual(["  line2", "- old", "+ new1", "+ new2", "  line4"]);
+  });
+
+  test("formatDiffForTerminal caps output and supports plain mode", () => {
+    const before = Array.from({ length: 10 }, (_, i) => `a${i}`).join("\n");
+    const after = Array.from({ length: 10 }, (_, i) => `b${i}`).join("\n");
+    const diff = computeCompactDiff(before, after);
+    const out = formatDiffForTerminal(diff, 4, false);
+    expect(out).toContain("- a0");
+    expect(out).toContain("+16 more lines");
+    expect(out).not.toContain("\x1b[");
+  });
+
+  test("resolveOptimizationConfig parses verbose flag and MCP_VERBOSE env", () => {
+    const defaultOpt = resolveOptimizationConfig({}, {}, {});
+    expect(defaultOpt.verboseLog).toBe(false);
+
+    const flagOpt = resolveOptimizationConfig(parseCliArgs(["--verbose"]), {}, {});
+    expect(flagOpt.verboseLog).toBe(true);
+
+    const envOpt = resolveOptimizationConfig({}, { MCP_VERBOSE: "1" }, {});
+    expect(envOpt.verboseLog).toBe(true);
+
+    const offOpt = resolveOptimizationConfig(parseCliArgs(["--no-verbose"]), { MCP_VERBOSE: "1" }, {});
+    expect(offOpt.verboseLog).toBe(false);
   });
 });

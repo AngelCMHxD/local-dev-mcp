@@ -4,6 +4,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { computeCompactDiff, formatDiffForTerminal, formatDiffStats } from "./diff.ts";
 import {
   getWorkspaceRoot,
   isCommandInPresets,
@@ -43,7 +44,27 @@ function formatActivityTime(): string {
   return `${hh}:${mm}:${ss}`;
 }
 
-function logActivity(cfg: RuntimeConfig, tool: string, detail: string, startMs: number, status?: string): void {
+function formatOutputPreview(text: string, maxLines = 12): string {
+  const trimmed = text.trim();
+  if (!trimmed) return "";
+  const lines = trimmed.split(/\r?\n/);
+  const shown = lines.slice(0, maxLines).map((l) => `  | ${l}`);
+  const remaining = lines.length - shown.length;
+  if (remaining > 0) {
+    shown.push(`  … (+${remaining} more line${remaining === 1 ? "" : "s"})`);
+  }
+  const joined = shown.join("\n");
+  return process.stdout.isTTY ? `\x1b[2m${joined}\x1b[0m` : joined;
+}
+
+function logActivity(
+  cfg: RuntimeConfig,
+  tool: string,
+  detail: string,
+  startMs: number,
+  status?: string,
+  verboseDetail?: string
+): void {
   if (!cfg.activityLog) return;
   const elapsed = Date.now() - startMs;
   const suffix = status ? ` · ${status}` : "";
@@ -52,6 +73,9 @@ function logActivity(cfg: RuntimeConfig, tool: string, detail: string, startMs: 
   const tag = isTty ? `\x1b[36m${tool}\x1b[0m` : tool;
   const ms = isTty ? `\x1b[2m(${elapsed}ms)\x1b[0m` : `(${elapsed}ms)`;
   console.log(`${ts} ${tag} ${detail}${suffix} ${ms}`);
+  if (cfg.verboseLog && verboseDetail) {
+    console.log(verboseDetail);
+  }
 }
 
 async function loadInitialGitignore(root: string, startDir: string, enabled: boolean): Promise<GitignoreMatcher> {
@@ -225,9 +249,9 @@ export function createMcpServer(cfg: RuntimeConfig, requestApproval: ApprovalFn)
     ? { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }
     : readAnnotations;
 
-  async function requireWriteApproval(toolName: string, summary: string) {
+  async function requireWriteApproval(toolName: string, summary: string, detail?: string) {
     if (cfg.mode !== "review") return;
-    const ok = await requestApproval(toolName, summary);
+    const ok = await requestApproval(toolName, summary, detail);
     if (!ok) throw new Error(`Denied by user in terminal: ${summary}`);
   }
 
@@ -569,10 +593,23 @@ export function createMcpServer(cfg: RuntimeConfig, requestApproval: ApprovalFn)
           throw new Error(`Write exceeds ${MAX_FILE_BYTES} byte limit.`);
         }
         const target = await resolveWritablePath(cfg, workspace, filePath);
-        await requireWriteApproval("write_file", `write_file ${filePath} (${content.length} chars)`);
+        let before = "";
+        try {
+          before = await fs.readFile(target, "utf8");
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        }
+        const diff = computeCompactDiff(before, content);
+        const diffStats = formatDiffStats(diff);
+        const diffPreview = formatDiffForTerminal(diff);
+        await requireWriteApproval(
+          "write_file",
+          `write_file ${filePath} (${content.length} chars, ${diffStats})`,
+          diffPreview
+        );
         await fs.mkdir(path.dirname(target), { recursive: true });
         await fs.writeFile(target, content, "utf8");
-        logActivity(cfg, "write_file", `${filePath} (${content.length} chars)`, t0);
+        logActivity(cfg, "write_file", `${filePath} (${diffStats})`, t0, undefined, diffPreview);
         return { content: [{ type: "text", text: `Wrote ${filePath}` }] };
       }
     );
@@ -619,13 +656,24 @@ export function createMcpServer(cfg: RuntimeConfig, requestApproval: ApprovalFn)
         const target = await resolveWritablePath(cfg, workspace, filePath);
         const current = await fs.readFile(target, "utf8");
         const { updated, totalReplacements } = applyEditsToContent(current, editList);
+        const diff = computeCompactDiff(current, updated);
+        const diffStats = formatDiffStats(diff);
+        const diffPreview = formatDiffForTerminal(diff);
 
         await requireWriteApproval(
           "edit_file",
-          `edit_file ${filePath} (${editList.length} edit(s), ${totalReplacements} match(es))`
+          `edit_file ${filePath} (${editList.length} edit(s), ${totalReplacements} match(es), ${diffStats})`,
+          diffPreview
         );
         await fs.writeFile(target, updated, "utf8");
-        logActivity(cfg, "edit_file", `${filePath} (${totalReplacements} replacement(s))`, t0);
+        logActivity(
+          cfg,
+          "edit_file",
+          `${filePath} (${totalReplacements} replacement(s), ${diffStats})`,
+          t0,
+          undefined,
+          diffPreview
+        );
         return { content: [{ type: "text", text: `Edited ${filePath} (${totalReplacements} replacement(s))` }] };
       }
     );
@@ -734,7 +782,14 @@ export function createMcpServer(cfg: RuntimeConfig, requestApproval: ApprovalFn)
 
           const rawCombined = [stdout, stderr ? `\n[stderr]\n${stderr}` : ""].join("").trim();
           const cleaned = cleanCommandOutput(rawCombined, cfg.stripAnsi);
-          logActivity(cfg, "run_command", displayCmd.slice(0, 80), t0, "exit 0");
+          logActivity(
+            cfg,
+            "run_command",
+            displayCmd.slice(0, 80),
+            t0,
+            "exit 0",
+            formatOutputPreview(cleaned)
+          );
           return {
             content: [
               {
@@ -759,7 +814,14 @@ export function createMcpServer(cfg: RuntimeConfig, requestApproval: ApprovalFn)
           if (errOut) parts.push(out ? `[stderr]\n${errOut}` : errOut);
           if (!out && !errOut) parts.push(cleanCommandOutput(e.message, cfg.stripAnsi).trim());
 
-          logActivity(cfg, "run_command", displayCmd.slice(0, 80), t0, `exit ${exitLabel}`);
+          logActivity(
+            cfg,
+            "run_command",
+            displayCmd.slice(0, 80),
+            t0,
+            `exit ${exitLabel}`,
+            formatOutputPreview(parts.slice(1).join("\n"))
+          );
           return {
             content: [
               {

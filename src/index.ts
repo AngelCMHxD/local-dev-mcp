@@ -3,12 +3,26 @@ import { NodeStreamableHTTPServerTransport } from "@modelcontextprotocol/node";
 import express, { type Request, type Response } from "express";
 import { AuthStore, createBearerAuthMiddleware, registerOAuthRoutes } from "./auth.ts";
 import { createMcpServer } from "./tools.ts";
-import { createTerminalApprovalGate, runBootSetup } from "./tui.ts";
+import { attachRuntimeHotkeys, createTerminalApprovalGate, runBootSetup } from "./tui.ts";
 
 async function main() {
   const store = new AuthStore();
   const cfg = await runBootSetup(store);
-  const requestApproval = createTerminalApprovalGate(cfg);
+  const hotkeys = attachRuntimeHotkeys(cfg);
+  const requestApproval = createTerminalApprovalGate(cfg, hotkeys);
+
+  const cleanup = () => {
+    hotkeys.dispose();
+  };
+  process.on("exit", cleanup);
+  process.on("SIGINT", () => {
+    cleanup();
+    process.exit(0);
+  });
+  process.on("SIGTERM", () => {
+    cleanup();
+    process.exit(0);
+  });
 
   const app = express();
   app.disable("x-powered-by");
@@ -55,6 +69,7 @@ async function main() {
       `compact=${cfg.compactOutput ? "on" : "off"}`,
       `ansiStrip=${cfg.stripAnsi ? "on" : "off"}`,
       `activityLog=${cfg.activityLog ? "on" : "off"}`,
+      `verbose=${cfg.verboseLog ? "on" : "off"}`,
     ];
     if (cfg.disabledTools.size > 0) {
       optParts.push(`disabled=[${[...cfg.disabledTools].join(",")}]`);
@@ -75,7 +90,8 @@ async function main() {
       console.log(lines.join("\n"));
     } else {
       p.note(lines.join("\n"), "Server Running");
-      p.outro("Ready for connections (Ctrl+C to stop).");
+      const hint = process.stdin.isTTY ? " (press 'v' to toggle verbose logs & diffs, Ctrl+C to stop)." : " (Ctrl+C to stop).";
+      p.outro(`Ready for connections${hint}`);
     }
   });
 }

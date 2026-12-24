@@ -112,6 +112,7 @@ All permission checks are enforced locally by the server (Gemini Web browser pro
 | `--no-compact` / `--compact` | Toggle compact tree, grouped search output, and deterministic log compression (repeated-line collapsing & mid-log diagnostic extraction) (default: on). |
 | `--no-strip-ansi` / `--strip-ansi` | Toggle ANSI escape & `\r` progress bar cleanup + `NO_COLOR=1` in `run_command` (default: on). |
 | `--no-activity-log` / `--activity-log` | Toggle real-time per-tool activity log in the server terminal (default: on). |
+| `--verbose` / `--no-verbose` | Show compact diffs and command output previews in the terminal log (default: off; press `v` at runtime to toggle, or `d` during `review` approval prompts). |
 | `--disable-tools=<list>` | Comma-separated tool names to hide from MCP registration (e.g. `delete_file,move_file`). |
 
 ### Environment Variables
@@ -133,6 +134,7 @@ Bun automatically loads `.env` files in the project root:
 - `MCP_COMPACT_OUTPUT=0` — Revert to legacy flat output for `list_files`/`search_files` and plain truncation for `run_command`.
 - `MCP_STRIP_ANSI=0` — Keep raw ANSI escape sequences in `run_command`.
 - `MCP_ACTIVITY_LOG=0` — Disable live terminal activity log.
+- `MCP_VERBOSE=1` — Start with verbose terminal logs and diff previews enabled.
 - `MCP_DISABLE_TOOLS` — Comma-separated tool names to omit from registration.
 
 ## Project Structure

@@ -36,6 +36,7 @@ export interface OptimizationConfig {
   stripAnsi: boolean;
   compactOutput: boolean;
   activityLog: boolean;
+  verboseLog: boolean;
   disabledTools: Set<string>;
 }
 
@@ -51,6 +52,7 @@ export interface SavedConfig {
   stripAnsi?: boolean;
   compactOutput?: boolean;
   activityLog?: boolean;
+  verboseLog?: boolean;
   disabledTools?: string[];
 }
 
@@ -73,7 +75,7 @@ export interface ExecError extends Error {
   killed?: boolean;
 }
 
-export type ApprovalFn = (actionKey: string, summary: string) => Promise<boolean>;
+export type ApprovalFn = (actionKey: string, summary: string, detail?: string) => Promise<boolean>;
 
 export const TOKEN_STORE_PATH = path.resolve(process.cwd(), ".mcp-tokens.json");
 export const CONFIG_STORE_PATH = path.resolve(process.cwd(), ".mcp-config.json");
