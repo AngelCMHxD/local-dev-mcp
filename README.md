@@ -102,6 +102,7 @@ Press while the server is running:
 - `v` — Toggle verbose logs and compact diff previews
 - `m` — Cycle permission mode (`review` → `auto` → `turbo`)
 - `f` — Toggle `full` mode (requires confirmation to enable; instant to disable)
+- `w` — List workspaces and optionally add a new folder at runtime
 - `p` — Mint a new one-time OAuth pairing code
 - `r` — Interactively revoke saved OAuth sessions
 - `?` / `h` — Show hotkey help

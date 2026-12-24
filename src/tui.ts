@@ -713,8 +713,62 @@ export function attachRuntimeHotkeys(cfg: RuntimeConfig, store?: AuthStore): Hot
       })();
       return;
     }
+    if (key === "w" || key === "W") {
+      prompting = true;
+      pause();
+      void (async () => {
+        try {
+          const list = [...cfg.workspaces.entries()]
+            .map(([name, dir]) => `  ${name}${name === cfg.defaultWorkspace ? " (default)" : ""}: ${dir}`)
+            .join("\n");
+          p.note(list, `Workspaces (${cfg.workspaces.size})`);
+
+          const addOne = await p.confirm({
+            message: "Add a workspace folder?",
+            initialValue: false,
+          });
+          if (p.isCancel(addOne) || !addOne) return;
+
+          const rawDir = await p.text({
+            message: "Workspace folder path:",
+            placeholder: process.cwd(),
+            validate(v) {
+              const trimmed = (v ?? "").trim();
+              if (!trimmed) return "Enter a directory path";
+              try {
+                const real = fsSync.realpathSync(path.resolve(trimmed));
+                if (!fsSync.statSync(real).isDirectory()) return "Path is not a directory";
+              } catch {
+                return "Directory does not exist";
+              }
+            },
+          });
+          if (p.isCancel(rawDir)) return;
+
+          const realDir = fsSync.realpathSync(path.resolve(rawDir.trim()));
+          const wsName = await p.text({
+            message: "Workspace alias:",
+            initialValue: path.basename(realDir) || "default",
+            validate(v) {
+              const n = (v ?? "").trim();
+              if (!n) return "Alias cannot be empty";
+              if (n.includes(",") || n.includes("=")) return "Alias cannot contain ',' or '='";
+              if (cfg.workspaces.has(n)) return `Workspace "${n}" already exists`;
+            },
+          });
+          if (p.isCancel(wsName)) return;
+
+          cfg.workspaces.set(wsName.trim(), realDir);
+          p.log.success(`Added workspace "${wsName.trim()}" -> ${realDir}`);
+        } finally {
+          prompting = false;
+          resume();
+        }
+      })();
+      return;
+    }
     if (key === "?" || key === "h" || key === "H") {
-      logHotkey("[hotkeys: v=verbose · m=cycle mode · f=toggle FULL (confirm) · p=new pairing code · r=revoke sessions · Ctrl+C=stop]");
+      logHotkey("[hotkeys: v=verbose · m=cycle mode · f=toggle FULL (confirm) · w=workspaces · p=new pairing code · r=revoke sessions · Ctrl+C=stop]");
     }
   };
 
