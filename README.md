@@ -101,6 +101,7 @@ All permission checks are enforced locally by the server (Gemini Web browser pro
 Press while the server is running:
 - `v` — Toggle verbose logs and compact diff previews
 - `m` — Cycle permission mode (`review` → `auto` → `turbo`)
+- `f` — Toggle `full` mode (requires confirmation to enable; instant to disable)
 - `p` — Mint a new one-time OAuth pairing code
 - `r` — Interactively revoke saved OAuth sessions
 - `?` / `h` — Show hotkey help

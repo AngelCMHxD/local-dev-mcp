@@ -303,14 +303,15 @@ export function attachRuntimeHotkeys(cfg: RuntimeConfig, store?: AuthStore): Hot
 
   let paused = false;
   let disposed = false;
-  let revoking = false;
+  let prompting = false;
+  let prevSafeMode: PermissionMode = cfg.mode === "full" ? "turbo" : cfg.mode;
 
   const logHotkey = (text: string) => {
     console.log(process.stdout.isTTY ? `\x1b[2m${text}\x1b[0m` : text);
   };
 
   const onData = (chunk: Buffer) => {
-    if (revoking) return;
+    if (prompting) return;
     const key = chunk.toString("utf8");
     if (key === "\u0003") {
       dispose();
@@ -324,7 +325,36 @@ export function attachRuntimeHotkeys(cfg: RuntimeConfig, store?: AuthStore): Hot
     }
     if (key === "m" || key === "M") {
       cfg.mode = cyclePermissionMode(cfg.mode);
+      prevSafeMode = cfg.mode;
       logHotkey(`[mode: ${cfg.mode.toUpperCase()}]`);
+      return;
+    }
+    if (key === "f" || key === "F") {
+      if (cfg.mode === "full") {
+        cfg.mode = prevSafeMode;
+        logHotkey(`[mode: ${cfg.mode.toUpperCase()} (full access disabled)]`);
+        return;
+      }
+      prompting = true;
+      pause();
+      void (async () => {
+        try {
+          const confirmed = await p.confirm({
+            message: "⚠ FULL ACCESS disables the folder jail and allows arbitrary commands anywhere on disk. Enable?",
+            initialValue: false,
+          });
+          if (!p.isCancel(confirmed) && confirmed) {
+            prevSafeMode = cfg.mode;
+            cfg.mode = "full";
+            p.log.warn("Mode switched to FULL (unrestricted access). Press 'f' or 'm' to exit.");
+          } else {
+            logHotkey(`[stayed in ${cfg.mode.toUpperCase()} mode]`);
+          }
+        } finally {
+          prompting = false;
+          resume();
+        }
+      })();
       return;
     }
     if ((key === "p" || key === "P") && store) {
@@ -337,7 +367,7 @@ export function attachRuntimeHotkeys(cfg: RuntimeConfig, store?: AuthStore): Hot
         logHotkey("[no active OAuth sessions]");
         return;
       }
-      revoking = true;
+      prompting = true;
       pause();
       void (async () => {
         try {
@@ -358,14 +388,14 @@ export function attachRuntimeHotkeys(cfg: RuntimeConfig, store?: AuthStore): Hot
             logHotkey("[no sessions revoked]");
           }
         } finally {
-          revoking = false;
+          prompting = false;
           resume();
         }
       })();
       return;
     }
     if (key === "?" || key === "h" || key === "H") {
-      logHotkey("[hotkeys: v=verbose · m=cycle mode (review/auto/turbo) · p=new pairing code · r=revoke sessions · Ctrl+C=stop]");
+      logHotkey("[hotkeys: v=verbose · m=cycle mode · f=toggle FULL (confirm) · p=new pairing code · r=revoke sessions · Ctrl+C=stop]");
     }
   };
 
