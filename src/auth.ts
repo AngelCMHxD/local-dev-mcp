@@ -124,6 +124,32 @@ export class AuthStore {
   }
 }
 
+export function createAuthorizeRateLimiter(maxAttempts = 10, windowMs = 60_000) {
+  const buckets = new Map<string, { count: number; resetMs: number }>();
+
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const forwarded = asString(req.headers["x-forwarded-for"]);
+    const key = forwarded ? forwarded.split(",")[0]!.trim() : req.ip || req.socket.remoteAddress || "unknown";
+    const now = Date.now();
+    const entry = buckets.get(key);
+
+    if (!entry || entry.resetMs <= now) {
+      buckets.set(key, { count: 1, resetMs: now + windowMs });
+      next();
+      return;
+    }
+
+    if (entry.count >= maxAttempts) {
+      const retryAfterSec = Math.max(1, Math.ceil((entry.resetMs - now) / 1000));
+      res.set("Retry-After", String(retryAfterSec)).status(429).send("Too many authorization attempts. Try again shortly.");
+      return;
+    }
+
+    entry.count += 1;
+    next();
+  };
+}
+
 export function registerOAuthRoutes(app: Express, publicUrl: string, store: AuthStore): void {
   const protectedResourceMetadata = {
     resource: `${publicUrl}/mcp`,
@@ -205,7 +231,9 @@ export function registerOAuthRoutes(app: Express, publicUrl: string, store: Auth
 </body></html>`);
   });
 
-  app.post("/authorize", (req: Request, res: Response) => {
+  const authorizeLimiter = createAuthorizeRateLimiter();
+
+  app.post("/authorize", authorizeLimiter, (req: Request, res: Response) => {
     const client_id = asString(req.body?.client_id);
     const redirect_uri = asString(req.body?.redirect_uri);
     const state = asString(req.body?.state);
