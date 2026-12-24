@@ -441,19 +441,20 @@ describe("MCP tools optimizations", () => {
   test("disabledTools controls registered tool list while keeping all tools by default", async () => {
     const defaultClient = await createTestClient(makeRuntimeCfg());
     const defaultNames = (await defaultClient.listTools()).tools.map((t: any) => t.name);
-    expect(defaultNames.length).toBe(12);
+    expect(defaultNames.length).toBe(13);
     expect(defaultNames).toContain("read_file");
     expect(defaultNames).toContain("delete_file");
     expect(defaultNames).toContain("start_process");
     expect(defaultNames).toContain("read_process_output");
     expect(defaultNames).toContain("stop_process");
+    expect(defaultNames).toContain("read_image");
     await defaultClient.close();
 
     const customClient = await createTestClient(
       makeRuntimeCfg({ disabledTools: new Set(["delete_file", "move_file"]) })
     );
     const customNames = (await customClient.listTools()).tools.map((t: any) => t.name);
-    expect(customNames.length).toBe(10);
+    expect(customNames.length).toBe(11);
     expect(customNames).not.toContain("delete_file");
     expect(customNames).not.toContain("move_file");
     await customClient.close();
@@ -758,5 +759,55 @@ describe("ProcessManager", () => {
     pm.stop(info.id);
     await new Promise((r) => setTimeout(r, 100));
     pm.stopAll();
+  });
+});
+
+describe("read_image tool", () => {
+  test("returns base64 image block for png and rejects unsupported extensions", async () => {
+    const tmpDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "mcp-img-test-")));
+    try {
+      const tinyPng = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+        "base64"
+      );
+      await fs.writeFile(path.join(tmpDir, "dot.png"), tinyPng);
+      await fs.writeFile(path.join(tmpDir, "note.txt"), "not an image");
+
+      const cfg: RuntimeConfig = {
+        port: 3456,
+        publicUrl: "https://example.com",
+        workspaces: new Map([["main", tmpDir]]),
+        defaultWorkspace: "main",
+        mode: "auto",
+        presets: new Set(),
+        browserPrompts: false,
+        headless: true,
+        maxOutputChars: 24_000,
+        maxReadLines: 400,
+        respectGitignore: true,
+        stripAnsi: true,
+        compactOutput: true,
+        activityLog: false,
+        verboseLog: false,
+        disabledTools: new Set(),
+      };
+
+      const client = await createTestClient(cfg);
+      const okRes = await client.callTool("read_image", { filePath: "dot.png" });
+      expect(okRes.isError).toBeUndefined();
+      expect(okRes.content[0]).toEqual({
+        type: "image",
+        mimeType: "image/png",
+        data: tinyPng.toString("base64"),
+      });
+
+      const badRes = await client.callTool("read_image", { filePath: "note.txt" });
+      expect(badRes.isError).toBe(true);
+      expect(badRes.content[0].text).toContain("Unsupported image format");
+
+      await client.close();
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

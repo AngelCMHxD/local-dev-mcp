@@ -31,6 +31,7 @@ import {
   IGNORED_DIRS,
   MAX_CMD_TIMEOUT_MS,
   MAX_FILE_BYTES,
+  MAX_IMAGE_BYTES,
   type ApprovalFn,
   type ExecError,
   type RuntimeConfig,
@@ -957,6 +958,49 @@ export function createMcpServer(
               text: info.running ? `Sent SIGTERM to ${processId}.` : `${processId} had already exited.`,
             },
           ],
+        };
+      }
+    );
+  }
+
+  // 13. read_image
+  if (isToolEnabled("read_image")) {
+    const IMAGE_MIME_TYPES: Record<string, string> = {
+      ".png": "image/png",
+      ".jpg": "image/jpeg",
+      ".jpeg": "image/jpeg",
+      ".gif": "image/gif",
+      ".webp": "image/webp",
+    };
+
+    server.registerTool(
+      "read_image",
+      {
+        title: "Read image file",
+        description: "Read a workspace image (.png, .jpg, .jpeg, .gif, .webp) and return it as a base64 MCP image block.",
+        inputSchema: z.object({
+          workspace: workspaceField,
+          filePath: z.string().describe("Relative path to the image file"),
+        }),
+        annotations: readAnnotations,
+      },
+      async ({ workspace, filePath }) => {
+        const t0 = Date.now();
+        const target = await resolveExistingPath(cfg, workspace, filePath);
+        const ext = path.extname(target).toLowerCase();
+        const mimeType = IMAGE_MIME_TYPES[ext];
+        if (!mimeType) {
+          throw new Error(`Unsupported image format "${ext || "(none)"}". Supported: ${Object.keys(IMAGE_MIME_TYPES).join(", ")}`);
+        }
+        const stat = await fs.stat(target);
+        if (!stat.isFile()) throw new Error("Target is not a regular file.");
+        if (stat.size > MAX_IMAGE_BYTES) {
+          throw new Error(`Image exceeds ${MAX_IMAGE_BYTES} byte limit (${stat.size} bytes).`);
+        }
+        const data = (await fs.readFile(target)).toString("base64");
+        logActivity(cfg, "read_image", `${filePath} (${mimeType}, ${stat.size}B)`, t0);
+        return {
+          content: [{ type: "image", data, mimeType }],
         };
       }
     );
