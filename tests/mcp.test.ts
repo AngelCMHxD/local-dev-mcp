@@ -351,6 +351,22 @@ describe("auth & config helpers", () => {
       expect(store.findSessionByAccessToken("wrong")).toBeUndefined();
       expect(store.findSessionByRefreshToken(issued.refresh_token)?.client_id).toBe("client_1");
       expect(store.findSessionByRefreshToken("wrong")).toBeUndefined();
+
+      store.authCodes.set("expired", {
+        client_id: "client_1",
+        redirect_uri: "https://example.com/cb",
+        code_challenge: "abc",
+        expMs: Date.now() - 1000,
+      });
+      store.authCodes.set("fresh", {
+        client_id: "client_1",
+        redirect_uri: "https://example.com/cb",
+        code_challenge: "def",
+        expMs: Date.now() + 60_000,
+      });
+      expect(store.pruneExpiredAuthCodes()).toBe(1);
+      expect(store.authCodes.has("expired")).toBe(false);
+      expect(store.authCodes.has("fresh")).toBe(true);
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }

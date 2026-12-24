@@ -89,6 +89,17 @@ export class AuthStore {
     return Boolean(client && client.redirect_uris.includes(redirect_uri));
   }
 
+  pruneExpiredAuthCodes(now = Date.now()): number {
+    let removed = 0;
+    for (const [code, entry] of this.authCodes.entries()) {
+      if (entry.expMs <= now) {
+        this.authCodes.delete(code);
+        removed++;
+      }
+    }
+    return removed;
+  }
+
   findSessionByAccessToken(token: string): SessionToken | undefined {
     for (const s of this.sessions.values()) {
       if (safeEqual(s.access_token, token)) return s;
@@ -301,6 +312,7 @@ export function registerOAuthRoutes(app: Express, publicUrl: string, store: Auth
       return;
     }
 
+    store.pruneExpiredAuthCodes();
     const code = crypto.randomBytes(24).toString("base64url");
     store.authCodes.set(code, { client_id, redirect_uri, code_challenge, expMs: Date.now() + 120_000 });
 
@@ -320,6 +332,7 @@ export function registerOAuthRoutes(app: Express, publicUrl: string, store: Auth
     const refresh_token = asString(req.body?.refresh_token);
 
     if (grant_type === "authorization_code") {
+      store.pruneExpiredAuthCodes();
       const entry = code ? store.authCodes.get(code) : undefined;
       if (code) store.authCodes.delete(code);
       if (
