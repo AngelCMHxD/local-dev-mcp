@@ -22,6 +22,7 @@ import {
 } from "../src/optimize.ts";
 import { createMcpServer } from "../src/tools.ts";
 import { computeCompactDiff, formatDiffForTerminal, formatDiffStats } from "../src/diff.ts";
+import { isRipgrepAvailable, searchWithRipgrep } from "../src/ripgrep.ts";
 import type { CommandPreset, PermissionMode, RuntimeConfig } from "../src/types.ts";
 
 async function createTestClient(cfg: RuntimeConfig) {
@@ -653,5 +654,65 @@ describe("diff preview & verbose log config", () => {
 
     const offOpt = resolveOptimizationConfig(parseCliArgs(["--no-verbose"]), { MCP_VERBOSE: "1" }, {});
     expect(offOpt.verboseLog).toBe(false);
+  });
+});
+
+describe("ripgrep search backend", () => {
+  test("matches, respects filesOnly/contextLines/include, and blocks .env when rg is installed", async () => {
+    if (!(await isRipgrepAvailable())) return;
+    const tmpDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "mcp-rg-test-")));
+    try {
+      await fs.writeFile(path.join(tmpDir, "a.ts"), "line1\nNEEDLE_TOKEN\nline3\n");
+      await fs.writeFile(path.join(tmpDir, "b.js"), "NEEDLE_TOKEN\n");
+      await fs.writeFile(path.join(tmpDir, ".env"), "SECRET=NEEDLE_TOKEN\n");
+      await fs.writeFile(path.join(tmpDir, ".env.example"), "EXAMPLE=NEEDLE_TOKEN\n");
+
+      const res = await searchWithRipgrep({
+        root: tmpDir,
+        startDir: tmpDir,
+        pattern: "NEEDLE_TOKEN",
+        isRegex: false,
+        respectGitignore: true,
+        filesOnly: false,
+        contextLines: 1,
+        maxResults: 20,
+        blockSensitiveEnv: true,
+        includeFilter: compileIncludeFilter("*.ts,.env*"),
+      });
+
+      expect(res).not.toBeNull();
+      const files = res!.grouped.map((g) => g.rel).sort();
+      expect(files).toEqual(["a.ts"]);
+
+      const filesOnlyRes = await searchWithRipgrep({
+        root: tmpDir,
+        startDir: tmpDir,
+        pattern: "NEEDLE_TOKEN",
+        isRegex: false,
+        respectGitignore: true,
+        filesOnly: true,
+        contextLines: 0,
+        maxResults: 20,
+        blockSensitiveEnv: true,
+        includeFilter: null,
+      });
+      expect(filesOnlyRes!.grouped.map((g) => g.rel).sort()).toEqual(["a.ts", "b.js"]);
+
+      const noneRes = await searchWithRipgrep({
+        root: tmpDir,
+        startDir: tmpDir,
+        pattern: "NO_SUCH_TOKEN_XYZ",
+        isRegex: false,
+        respectGitignore: true,
+        filesOnly: false,
+        contextLines: 0,
+        maxResults: 20,
+        blockSensitiveEnv: true,
+        includeFilter: null,
+      });
+      expect(noneRes).toEqual({ grouped: [], totalCollected: 0 });
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

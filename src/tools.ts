@@ -24,6 +24,7 @@ import {
   isNoisySearchFile,
   truncateText,
 } from "./optimize.ts";
+import { searchWithRipgrep, type FileHits } from "./ripgrep.ts";
 import {
   CMD_TIMEOUT_MS,
   IGNORED_DIRS,
@@ -373,14 +374,20 @@ export function createMcpServer(cfg: RuntimeConfig, requestApproval: ApprovalFn)
         const regex = isRegex ? new RegExp(pattern, "i") : null;
         const needle = pattern.toLowerCase();
 
-        interface FileHits {
-          rel: string;
-          totalHits: number;
-          lines: string[];
-          flatMatches: string[];
-        }
+        const rgResult = await searchWithRipgrep({
+          root,
+          startDir,
+          pattern,
+          isRegex,
+          respectGitignore: cfg.respectGitignore,
+          filesOnly,
+          contextLines,
+          maxResults,
+          blockSensitiveEnv: cfg.mode !== "full",
+          includeFilter,
+        });
 
-        const grouped: FileHits[] = [];
+        let grouped: FileHits[] = [];
         let totalCollected = 0;
 
         async function walk(current: string, matcher: GitignoreMatcher) {
@@ -479,7 +486,12 @@ export function createMcpServer(cfg: RuntimeConfig, requestApproval: ApprovalFn)
           }
         }
 
-        await walk(startDir, initialMatcher);
+        if (rgResult) {
+          grouped = rgResult.grouped;
+          totalCollected = rgResult.totalCollected;
+        } else {
+          await walk(startDir, initialMatcher);
+        }
 
         let output: string;
         if (grouped.length === 0) {
