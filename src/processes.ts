@@ -103,6 +103,10 @@ export class ProcessManager {
     };
   }
 
+  list(): ManagedProcessInfo[] {
+    return [...this.procs.values()].map((entry) => this.toInfo(entry));
+  }
+
   stop(id: string): ManagedProcessInfo {
     const entry = this.procs.get(id);
     if (!entry) {

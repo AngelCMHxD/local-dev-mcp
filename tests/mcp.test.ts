@@ -501,10 +501,11 @@ describe("MCP tools optimizations", () => {
   test("disabledTools controls registered tool list while keeping all tools by default", async () => {
     const defaultClient = await createTestClient(makeRuntimeCfg());
     const defaultNames = (await defaultClient.listTools()).tools.map((t: any) => t.name);
-    expect(defaultNames.length).toBe(13);
+    expect(defaultNames.length).toBe(14);
     expect(defaultNames).toContain("read_file");
     expect(defaultNames).toContain("delete_file");
     expect(defaultNames).toContain("start_process");
+    expect(defaultNames).toContain("list_processes");
     expect(defaultNames).toContain("read_process_output");
     expect(defaultNames).toContain("stop_process");
     expect(defaultNames).toContain("read_image");
@@ -514,7 +515,7 @@ describe("MCP tools optimizations", () => {
       makeRuntimeCfg({ disabledTools: new Set(["delete_file", "move_file"]) })
     );
     const customNames = (await customClient.listTools()).tools.map((t: any) => t.name);
-    expect(customNames.length).toBe(11);
+    expect(customNames.length).toBe(12);
     expect(customNames).not.toContain("delete_file");
     expect(customNames).not.toContain("move_file");
     await customClient.close();
@@ -811,6 +812,7 @@ describe("ProcessManager", () => {
     );
     expect(info.id.startsWith("proc_")).toBe(true);
     expect(info.running).toBe(true);
+    expect(pm.list().some((p) => p.id === info.id)).toBe(true);
 
     await new Promise((r) => setTimeout(r, 150));
     const out = pm.readOutput(info.id);

@@ -136,6 +136,7 @@ export const ALL_TOOL_NAMES = [
   "move_file",
   "run_command",
   "start_process",
+  "list_processes",
   "read_process_output",
   "stop_process",
 ] as const;

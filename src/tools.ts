@@ -976,7 +976,33 @@ export function createMcpServer(
     );
   }
 
-  // 13. read_image
+  // 13. list_processes
+  if (isToolEnabled("list_processes")) {
+    server.registerTool(
+      "list_processes",
+      {
+        title: "List background processes",
+        description: "List all background processes started via start_process and their status.",
+        inputSchema: z.object({}),
+        annotations: readAnnotations,
+      },
+      async () => {
+        const t0 = Date.now();
+        const list = processManager.list();
+        logActivity(cfg, "list_processes", `${list.length} process(es)`, t0);
+        if (list.length === 0) {
+          return { content: [{ type: "text", text: "No background processes started." }] };
+        }
+        const lines = list.map((proc) => {
+          const state = proc.running ? "running" : `exited (${proc.exitCode ?? proc.signal ?? "unknown"})`;
+          return `- ${proc.id} [${state}] pid=${proc.pid ?? "?"}: ${proc.command}`;
+        });
+        return { content: [{ type: "text", text: lines.join("\n") }] };
+      }
+    );
+  }
+
+  // 14. read_image
   if (isToolEnabled("read_image")) {
     const IMAGE_MIME_TYPES: Record<string, string> = {
       ".png": "image/png",

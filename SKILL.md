@@ -1,6 +1,6 @@
 ---
 name: local-dev-mcp
-description: Use when working on local repositories connected via the Local Dev MCP server (list_workspaces, list_files, search_files, read_file, read_image, write_file, edit_file, delete_file, move_file, run_command, start_process, read_process_output, stop_process) to enforce token-efficient exploration, surgical edits, and automated verification.
+description: Use when working on local repositories connected via the Local Dev MCP server (list_workspaces, list_files, search_files, read_file, read_image, write_file, edit_file, delete_file, move_file, run_command, start_process, list_processes, read_process_output, stop_process) to enforce token-efficient exploration, surgical edits, and automated verification.
 ---
 
 # Local Dev MCP Coding Workflow

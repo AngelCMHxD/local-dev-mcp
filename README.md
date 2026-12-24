@@ -92,6 +92,7 @@ All permission checks are enforced locally by the server (Gemini Web browser pro
 | `move_file` | Move or rename a file within a workspace. |
 | `run_command` | Execute a command governed by the active permission mode (supports optional `timeoutMs` up to 5 min), with ANSI/progress cleanup, deduplicated stderr on errors, repeated-line collapsing, and diagnostic-aware head+tail truncation. |
 | `start_process` | Start a long-running background process (e.g., dev server) governed by permission mode. |
+| `list_processes` | List background processes started via `start_process` and their status. |
 | `read_process_output` | Read buffered stdout/stderr output and status of a background process. |
 | `stop_process` | Stop a background process started via `start_process`. |
 | `read_image` | Read a workspace image (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`) as a base64 MCP image block. |
