@@ -24,6 +24,57 @@ export function cleanCommandOutput(text: string, stripAnsi: boolean): string {
   return lines.join("\n").replace(/\n{3,}/g, "\n\n");
 }
 
+const DIAGNOSTIC_LINE_RE =
+  /(?:^|[\s:(\[])(?:error|err!|fatal|panic|fail(?:ed)?|exception|traceback|assertionerror|typeerror|referenceerror|syntaxerror|uncaught)\b|\bTS\d{4,5}:|\bE[A-Z]{3,}\b:|^\s*(?:\(fail\)|FAIL\b|✗|×|✖)\s/i;
+const ZERO_ERROR_SUMMARY_RE = /\b0\s+(?:errors?|fail(?:ed|ures?)?)\b/i;
+
+export function collapseRepeatedLines(text: string): string {
+  if (!text.includes("\n")) return text;
+  const lines = text.split("\n");
+  const out: string[] = [];
+
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i]!;
+    let j = i + 1;
+    if (line.trim().length > 0) {
+      while (j < lines.length && lines[j] === line) j++;
+    }
+    const runLen = j - i;
+    if (runLen >= 3) {
+      const note = `... [repeated ${runLen - 1} more times]`;
+      const savedChars = (runLen - 1) * (line.length + 1) - (note.length + 1);
+      if (savedChars > 0) {
+        out.push(line, note);
+        i = j;
+        continue;
+      }
+    }
+    for (let k = i; k < j; k++) out.push(lines[k]!);
+    i = j;
+  }
+
+  return out.join("\n");
+}
+
+function findLineAlignedRange(
+  text: string,
+  headBudget: number,
+  tailBudget: number
+): { headEnd: number; tailStart: number } {
+  let headEnd = headBudget;
+  const headSearchFloor = Math.floor(headBudget * 0.7);
+  const headNl = text.lastIndexOf("\n", headBudget);
+  if (headNl >= headSearchFloor) headEnd = headNl;
+
+  let tailStart = text.length - tailBudget;
+  const tailSearchCeil = tailStart + Math.floor(tailBudget * 0.3);
+  const tailNl = text.indexOf("\n", tailStart);
+  if (tailNl !== -1 && tailNl <= tailSearchCeil) tailStart = tailNl + 1;
+
+  return { headEnd, tailStart };
+}
+
 export function truncateText(
   text: string,
   maxChars: number,
@@ -37,22 +88,79 @@ export function truncateText(
 
   const headBudget = Math.max(1, Math.floor(maxChars * 0.25));
   const tailBudget = Math.max(1, maxChars - headBudget);
-
-  let headEnd = headBudget;
-  const headSearchFloor = Math.floor(headBudget * 0.7);
-  const headNl = text.lastIndexOf("\n", headBudget);
-  if (headNl >= headSearchFloor) headEnd = headNl;
-
-  let tailStart = text.length - tailBudget;
-  const tailSearchCeil = tailStart + Math.floor(tailBudget * 0.3);
-  const tailNl = text.indexOf("\n", tailStart);
-  if (tailNl !== -1 && tailNl <= tailSearchCeil) tailStart = tailNl + 1;
-
+  const { headEnd, tailStart } = findLineAlignedRange(text, headBudget, tailBudget);
   if (headEnd >= tailStart) return text;
 
   const omitted = text.slice(headEnd, tailStart);
   const omittedLines = omitted.split("\n").length;
   return `${text.slice(0, headEnd)}\n\n...[omitted ${omitted.length} chars (~${omittedLines} lines)]...\n\n${text.slice(tailStart)}`;
+}
+
+export function compressCommandOutput(
+  text: string,
+  maxChars: number,
+  compactOutput: boolean
+): string {
+  if (!compactOutput) return truncateText(text, maxChars, "middle");
+
+  const collapsed = collapseRepeatedLines(text);
+  if (maxChars <= 0 || collapsed.length <= maxChars) return collapsed;
+
+  const headBudget = Math.max(1, Math.floor(maxChars * 0.2));
+  const tailBudget = Math.max(1, Math.floor(maxChars * 0.6));
+  const diagBudget = Math.max(0, maxChars - headBudget - tailBudget);
+  if (diagBudget < 80) return truncateText(collapsed, maxChars, "middle");
+
+  const { headEnd, tailStart } = findLineAlignedRange(collapsed, headBudget, tailBudget);
+  if (headEnd >= tailStart) return collapsed;
+
+  const omitted = collapsed.slice(headEnd, tailStart);
+  const headText = collapsed.slice(0, headEnd);
+  let startLineNum = 1;
+  for (let i = 0; i < headText.length; i++) {
+    if (headText[i] === "\n") startLineNum++;
+  }
+
+  const omittedLinesArr = omitted.split("\n");
+  const seen = new Map<string, { lineNum: number; text: string; count: number }>();
+  const orderedKeys: string[] = [];
+
+  for (let idx = 0; idx < omittedLinesArr.length; idx++) {
+    const rawLine = omittedLinesArr[idx]!;
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    if (!DIAGNOSTIC_LINE_RE.test(trimmed) || ZERO_ERROR_SUMMARY_RE.test(trimmed)) continue;
+
+    const existing = seen.get(trimmed);
+    if (existing) {
+      existing.count++;
+    } else {
+      const clipped = trimmed.length > 240 ? `${trimmed.slice(0, 237)}...` : trimmed;
+      seen.set(trimmed, { lineNum: startLineNum + idx, text: clipped, count: 1 });
+      orderedKeys.push(trimmed);
+    }
+  }
+
+  if (orderedKeys.length === 0) {
+    return truncateText(collapsed, maxChars, "middle");
+  }
+
+  const selected: string[] = [];
+  let usedChars = 0;
+  for (const key of orderedKeys) {
+    if (selected.length >= 40) break;
+    const item = seen.get(key)!;
+    const suffix = item.count > 1 ? ` (×${item.count})` : "";
+    const formatted = `L${item.lineNum}: ${item.text}${suffix}`;
+    if (usedChars + formatted.length + 1 > diagBudget && selected.length > 0) break;
+    selected.push(formatted);
+    usedChars += formatted.length + 1;
+  }
+
+  const hiddenDiagCount = orderedKeys.length - selected.length;
+  const moreNote = hiddenDiagCount > 0 ? `\n... (+${hiddenDiagCount} more diagnostic line(s))` : "";
+
+  return `${headText}\n\n...[omitted ${omitted.length} chars (~${omittedLinesArr.length} lines); extracted ${selected.length} diagnostic line(s):]\n${selected.join("\n")}${moreNote}\n...[continuing tail]...\n\n${collapsed.slice(tailStart)}`;
 }
 
 export function isBinaryExtension(fileName: string): boolean {

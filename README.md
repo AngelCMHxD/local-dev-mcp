@@ -90,7 +90,7 @@ All permission checks are enforced locally by the server (Gemini Web browser pro
 | `edit_file` | Targeted search-and-replace (`oldText` → `newText`) or atomic multi-edit (`edits[]`), with CRLF tolerance and uniqueness checks. |
 | `delete_file` | Delete a single file. |
 | `move_file` | Move or rename a file within a workspace. |
-| `run_command` | Execute a command governed by the active permission mode, with ANSI/progress cleanup, deduplicated stderr on errors, and head+tail truncation. |
+| `run_command` | Execute a command governed by the active permission mode, with ANSI/progress cleanup, deduplicated stderr on errors, repeated-line collapsing, and diagnostic-aware head+tail truncation. |
 
 ## Configuration
 
@@ -109,7 +109,7 @@ All permission checks are enforced locally by the server (Gemini Web browser pro
 | `--max-read-lines=<n>` | Default line cap for `read_file` when `endLine` is omitted (`0` disables cap; default: `250`). |
 | `--max-output-chars=<n>` | Max response characters before truncation (min `500`; default: `24000`). |
 | `--no-gitignore` / `--gitignore` | Toggle `.gitignore` filtering in `list_files` and `search_files` (default: on). |
-| `--no-compact` / `--compact` | Toggle compact tree & grouped search output vs. legacy flat format (default: on). |
+| `--no-compact` / `--compact` | Toggle compact tree, grouped search output, and deterministic log compression (repeated-line collapsing & mid-log diagnostic extraction) (default: on). |
 | `--no-strip-ansi` / `--strip-ansi` | Toggle ANSI escape & `\r` progress bar cleanup + `NO_COLOR=1` in `run_command` (default: on). |
 | `--no-activity-log` / `--activity-log` | Toggle real-time per-tool activity log in the server terminal (default: on). |
 | `--disable-tools=<list>` | Comma-separated tool names to hide from MCP registration (e.g. `delete_file,move_file`). |
@@ -130,7 +130,7 @@ Bun automatically loads `.env` files in the project root:
 - `MCP_MAX_READ_LINES` — Same as `--max-read-lines` (`0` = unlimited, default: `250`).
 - `MCP_MAX_OUTPUT_CHARS` — Same as `--max-output-chars` (default: `24000`).
 - `MCP_RESPECT_GITIGNORE=0` — Disable `.gitignore` filtering.
-- `MCP_COMPACT_OUTPUT=0` — Revert to legacy flat output for `list_files`/`search_files`.
+- `MCP_COMPACT_OUTPUT=0` — Revert to legacy flat output for `list_files`/`search_files` and plain truncation for `run_command`.
 - `MCP_STRIP_ANSI=0` — Keep raw ANSI escape sequences in `run_command`.
 - `MCP_ACTIVITY_LOG=0` — Disable live terminal activity log.
 - `MCP_DISABLE_TOOLS` — Comma-separated tool names to omit from registration.

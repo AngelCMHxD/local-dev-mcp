@@ -14,7 +14,9 @@ import {
 import {
   buildSafeEnv,
   cleanCommandOutput,
+  collapseRepeatedLines,
   compileIncludeFilter,
+  compressCommandOutput,
   GitignoreMatcher,
   truncateText,
 } from "../src/optimize.ts";
@@ -234,6 +236,45 @@ describe("token & efficiency helpers", () => {
     expect(out).toContain("line-001");
     expect(out).toContain("line-100");
     expect(out).toContain("...[omitted ");
+  });
+
+  test("collapseRepeatedLines collapses noisy runs only when it saves chars", () => {
+    const spam = [
+      "start",
+      ...Array.from({ length: 10 }, () => "retrying connection to upstream server..."),
+      "}",
+      "}",
+      "}",
+      "done",
+    ].join("\n");
+    const out = collapseRepeatedLines(spam);
+    expect(out).toContain("retrying connection to upstream server...\n... [repeated 9 more times]");
+    // Short runs where the note would be longer than the lines themselves stay verbatim
+    expect(out).toContain("}\n}\n}");
+    expect(out.endsWith("done")).toBe(true);
+  });
+
+  test("compressCommandOutput rescues diagnostic lines from omitted middle and respects compactOutput=false", () => {
+    const lines: string[] = [];
+    for (let i = 1; i <= 120; i++) {
+      if (i === 55) lines.push("src/app.ts(12,5): error TS2322: Type 'string' is not assignable to type 'number'.");
+      else if (i === 60 || i === 61) lines.push("TypeError: cannot read properties of undefined (reading 'id')");
+      else if (i === 65) lines.push("completed build step with 0 errors");
+      else lines.push(`info log entry number ${String(i).padStart(3, "0")} processing module payload`);
+    }
+    const raw = lines.join("\n");
+
+    const compressed = compressCommandOutput(raw, 1200, true);
+    expect(compressed).toContain("info log entry number 001");
+    expect(compressed).toContain("info log entry number 120");
+    expect(compressed).toContain("extracted 2 diagnostic line(s):");
+    expect(compressed).toContain("L55: src/app.ts(12,5): error TS2322:");
+    expect(compressed).toContain("L60: TypeError: cannot read properties of undefined (reading 'id') (×2)");
+    expect(compressed).not.toContain("0 errors");
+
+    const plain = compressCommandOutput(raw, 1200, false);
+    expect(plain).toContain("...[omitted ");
+    expect(plain).not.toContain("extracted ");
   });
 
   test("GitignoreMatcher handles globs, directories, and negation", () => {

@@ -15,6 +15,7 @@ import {
   buildSafeEnv,
   cleanCommandOutput,
   compileIncludeFilter,
+  compressCommandOutput,
   GitignoreMatcher,
   isBinaryBuffer,
   isBinaryExtension,
@@ -734,7 +735,11 @@ export function createMcpServer(cfg: RuntimeConfig, requestApproval: ApprovalFn)
             content: [
               {
                 type: "text",
-                text: truncateText(cleaned || "(exit 0, no output)", cfg.maxOutputChars, "middle"),
+                text: compressCommandOutput(
+                  cleaned || "(exit 0, no output)",
+                  cfg.maxOutputChars,
+                  cfg.compactOutput
+                ),
               },
             ],
           };
@@ -752,7 +757,12 @@ export function createMcpServer(cfg: RuntimeConfig, requestApproval: ApprovalFn)
 
           logActivity(cfg, "run_command", displayCmd.slice(0, 80), t0, `exit ${exitLabel}`);
           return {
-            content: [{ type: "text", text: truncateText(parts.join("\n"), cfg.maxOutputChars, "middle") }],
+            content: [
+              {
+                type: "text",
+                text: compressCommandOutput(parts.join("\n"), cfg.maxOutputChars, cfg.compactOutput),
+              },
+            ],
             isError: true,
           };
         }
