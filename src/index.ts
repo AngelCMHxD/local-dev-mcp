@@ -54,6 +54,10 @@ async function main() {
     }
   });
 
+  app.get("/health", (_req, res) => {
+    res.json({ ok: true });
+  });
+
   app.get("/mcp", (_req, res) => {
     res.status(405).json({ error: "Method Not Allowed" });
   });
