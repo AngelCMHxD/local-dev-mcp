@@ -83,9 +83,11 @@ export type ApprovalFn = (actionKey: string, summary: string, detail?: string) =
 export const TOKEN_STORE_PATH = path.resolve(process.cwd(), ".mcp-tokens.json");
 export const CONFIG_STORE_PATH = path.resolve(process.cwd(), ".mcp-config.json");
 export const MAX_FILE_BYTES = 256 * 1024;
+export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 export const MAX_OUTPUT_CHARS = 24_000;
 export const DEFAULT_MAX_READ_LINES = 400;
 export const CMD_TIMEOUT_MS = 30_000;
+export const MAX_CMD_TIMEOUT_MS = 300_000;
 export const APPROVAL_TIMEOUT_MS = 45_000;
 export const IGNORED_DIRS = new Set(["node_modules", ".git", "dist", "build", ".next", ".turbo"]);
 export const IGNORED_SEARCH_FILES = new Set([

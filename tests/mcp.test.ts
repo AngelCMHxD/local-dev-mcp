@@ -24,6 +24,7 @@ import { createMcpServer } from "../src/tools.ts";
 import { computeCompactDiff, formatDiffForTerminal, formatDiffStats } from "../src/diff.ts";
 import { isRipgrepAvailable, searchWithRipgrep } from "../src/ripgrep.ts";
 import { extractCloudflaredUrl, parseTunnelProvider } from "../src/tunnel.ts";
+import { ProcessManager } from "../src/processes.ts";
 import type { CommandPreset, PermissionMode, RuntimeConfig } from "../src/types.ts";
 
 async function createTestClient(cfg: RuntimeConfig) {
@@ -437,19 +438,22 @@ describe("MCP tools optimizations", () => {
     ...overrides,
   });
 
-  test("disabledTools controls registered tool list while keeping 9 core tools by default", async () => {
+  test("disabledTools controls registered tool list while keeping all tools by default", async () => {
     const defaultClient = await createTestClient(makeRuntimeCfg());
     const defaultNames = (await defaultClient.listTools()).tools.map((t: any) => t.name);
-    expect(defaultNames.length).toBe(9);
+    expect(defaultNames.length).toBe(12);
     expect(defaultNames).toContain("read_file");
     expect(defaultNames).toContain("delete_file");
+    expect(defaultNames).toContain("start_process");
+    expect(defaultNames).toContain("read_process_output");
+    expect(defaultNames).toContain("stop_process");
     await defaultClient.close();
 
     const customClient = await createTestClient(
       makeRuntimeCfg({ disabledTools: new Set(["delete_file", "move_file"]) })
     );
     const customNames = (await customClient.listTools()).tools.map((t: any) => t.name);
-    expect(customNames.length).toBe(7);
+    expect(customNames.length).toBe(10);
     expect(customNames).not.toContain("delete_file");
     expect(customNames).not.toContain("move_file");
     await customClient.close();
@@ -731,5 +735,28 @@ describe("tunnel helpers", () => {
     const sample = "INF +---------------------------------------+\nINF |  https://cool-breeze-1234.trycloudflare.com  |\n";
     expect(extractCloudflaredUrl(sample)).toBe("https://cool-breeze-1234.trycloudflare.com");
     expect(extractCloudflaredUrl("no url here")).toBeNull();
+  });
+});
+
+describe("ProcessManager", () => {
+  test("starts, reads buffered output, and stops a background process", async () => {
+    const pm = new ProcessManager();
+    const info = pm.start(
+      "bun",
+      ["-e", "console.log('PROC_READY'); setInterval(() => {}, 5000);"],
+      process.cwd(),
+      process.env,
+      false
+    );
+    expect(info.id.startsWith("proc_")).toBe(true);
+    expect(info.running).toBe(true);
+
+    await new Promise((r) => setTimeout(r, 150));
+    const out = pm.readOutput(info.id);
+    expect(out.output).toContain("PROC_READY");
+
+    pm.stop(info.id);
+    await new Promise((r) => setTimeout(r, 100));
+    pm.stopAll();
   });
 });

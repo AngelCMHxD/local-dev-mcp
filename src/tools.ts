@@ -25,9 +25,11 @@ import {
   truncateText,
 } from "./optimize.ts";
 import { searchWithRipgrep, type FileHits } from "./ripgrep.ts";
+import { ProcessManager } from "./processes.ts";
 import {
   CMD_TIMEOUT_MS,
   IGNORED_DIRS,
+  MAX_CMD_TIMEOUT_MS,
   MAX_FILE_BYTES,
   type ApprovalFn,
   type ExecError,
@@ -214,7 +216,11 @@ async function readSingleFileSlice(
   };
 }
 
-export function createMcpServer(cfg: RuntimeConfig, requestApproval: ApprovalFn): McpServer {
+export function createMcpServer(
+  cfg: RuntimeConfig,
+  requestApproval: ApprovalFn,
+  processManager: ProcessManager = new ProcessManager()
+): McpServer {
   const wsNames = [...cfg.workspaces.keys()];
   const wsSummary =
     wsNames.length <= 1
@@ -754,11 +760,19 @@ export function createMcpServer(cfg: RuntimeConfig, requestApproval: ApprovalFn)
           command: z.string().describe("Executable (or shell command in turbo/full)"),
           args: z.array(z.string()).default([]).describe("Arguments"),
           cwd: z.string().default(".").describe("Working directory"),
+          timeoutMs: z
+            .number()
+            .int()
+            .min(1_000)
+            .max(MAX_CMD_TIMEOUT_MS)
+            .optional()
+            .describe(`Timeout in ms (default ${CMD_TIMEOUT_MS}, max ${MAX_CMD_TIMEOUT_MS})`),
         }),
         annotations: writeAnnotations,
       },
-      async ({ workspace, command, args, cwd }) => {
+      async ({ workspace, command, args, cwd, timeoutMs }) => {
         const t0 = Date.now();
+        const effectiveTimeout = timeoutMs ?? CMD_TIMEOUT_MS;
         const safeCwd = await resolveExistingPath(cfg, workspace, cwd);
         const displayCmd = [command, ...args].join(" ");
         const safeEnv = buildSafeEnv(cfg.mode, cfg.stripAnsi);
@@ -780,14 +794,14 @@ export function createMcpServer(cfg: RuntimeConfig, requestApproval: ApprovalFn)
           const { stdout, stderr } = useShell
             ? await execAsync(displayCmd, {
                 cwd: safeCwd,
-                timeout: CMD_TIMEOUT_MS,
+                timeout: effectiveTimeout,
                 maxBuffer: 512 * 1024,
                 env: safeEnv,
               })
             : await execFileAsync(command, args, {
                 cwd: safeCwd,
                 shell: false,
-                timeout: CMD_TIMEOUT_MS,
+                timeout: effectiveTimeout,
                 maxBuffer: 512 * 1024,
                 env: safeEnv,
               });
@@ -844,6 +858,106 @@ export function createMcpServer(cfg: RuntimeConfig, requestApproval: ApprovalFn)
             isError: true,
           };
         }
+      }
+    );
+  }
+
+  // 10. start_process
+  if (isToolEnabled("start_process")) {
+    server.registerTool(
+      "start_process",
+      {
+        title: "Start background process",
+        description: "Start a long-running background process (e.g. dev server) governed by server permission mode.",
+        inputSchema: z.object({
+          workspace: workspaceField,
+          command: z.string().describe("Executable (or shell command in turbo/full)"),
+          args: z.array(z.string()).default([]).describe("Arguments"),
+          cwd: z.string().default(".").describe("Working directory"),
+        }),
+        annotations: writeAnnotations,
+      },
+      async ({ workspace, command, args, cwd }) => {
+        const t0 = Date.now();
+        const safeCwd = await resolveExistingPath(cfg, workspace, cwd);
+        const displayCmd = [command, ...args].join(" ");
+        const safeEnv = buildSafeEnv(cfg.mode, cfg.stripAnsi);
+
+        if (cfg.mode === "review") {
+          const ok = await requestApproval(`cmd:${command}`, `start_process: ${displayCmd}`);
+          if (!ok) throw new Error(`Process start denied by user: ${displayCmd}`);
+        } else if (cfg.mode === "auto") {
+          if (!isCommandInPresets(cfg.presets, command, args)) {
+            const ok = await requestApproval(`cmd:${command}`, `Unlisted background command: ${displayCmd}`);
+            if (!ok) throw new Error(`Command "${displayCmd}" not in allowlist and was denied.`);
+          }
+        }
+
+        const useShell = cfg.mode === "turbo" || cfg.mode === "full";
+        const info = processManager.start(command, args, safeCwd, safeEnv, useShell);
+        logActivity(cfg, "start_process", `${info.id} ${displayCmd.slice(0, 60)}`, t0, `pid ${info.pid ?? "?"}`);
+        return {
+          content: [{ type: "text", text: `Started ${info.id} (pid ${info.pid ?? "unknown"}): ${info.command}` }],
+        };
+      }
+    );
+  }
+
+  // 11. read_process_output
+  if (isToolEnabled("read_process_output")) {
+    server.registerTool(
+      "read_process_output",
+      {
+        title: "Read background process output",
+        description: "Read buffered stdout/stderr output and status of a background process started via start_process.",
+        inputSchema: z.object({
+          processId: z.string().describe("Process ID returned by start_process"),
+          tailLines: z.number().int().min(1).max(500).default(80).describe("Number of recent lines to return"),
+        }),
+        annotations: readAnnotations,
+      },
+      async ({ processId, tailLines }) => {
+        const t0 = Date.now();
+        const res = processManager.readOutput(processId, tailLines);
+        const state = res.running ? "running" : `exited (${res.exitCode ?? res.signal ?? "unknown"})`;
+        const cleaned = cleanCommandOutput(res.output, cfg.stripAnsi);
+        logActivity(cfg, "read_process_output", `${processId} · ${state}`, t0);
+        return {
+          content: [
+            {
+              type: "text",
+              text: truncateText(`[${processId} · ${state}]\n${cleaned || "(no output yet)"}`, cfg.maxOutputChars),
+            },
+          ],
+        };
+      }
+    );
+  }
+
+  // 12. stop_process
+  if (isToolEnabled("stop_process")) {
+    server.registerTool(
+      "stop_process",
+      {
+        title: "Stop background process",
+        description: "Stop a background process started via start_process.",
+        inputSchema: z.object({
+          processId: z.string().describe("Process ID returned by start_process"),
+        }),
+        annotations: writeAnnotations,
+      },
+      async ({ processId }) => {
+        const t0 = Date.now();
+        const info = processManager.stop(processId);
+        logActivity(cfg, "stop_process", processId, t0, info.running ? "SIGTERM sent" : "already exited");
+        return {
+          content: [
+            {
+              type: "text",
+              text: info.running ? `Sent SIGTERM to ${processId}.` : `${processId} had already exited.`,
+            },
+          ],
+        };
       }
     );
   }

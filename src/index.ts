@@ -2,17 +2,20 @@ import * as p from "@clack/prompts";
 import { NodeStreamableHTTPServerTransport } from "@modelcontextprotocol/node";
 import express, { type Request, type Response } from "express";
 import { AuthStore, createBearerAuthMiddleware, registerOAuthRoutes } from "./auth.ts";
+import { ProcessManager } from "./processes.ts";
 import { createMcpServer } from "./tools.ts";
 import { attachRuntimeHotkeys, createTerminalApprovalGate, runBootSetup } from "./tui.ts";
 
 async function main() {
   const store = new AuthStore();
   const cfg = await runBootSetup(store);
+  const processManager = new ProcessManager();
   const hotkeys = attachRuntimeHotkeys(cfg);
   const requestApproval = createTerminalApprovalGate(cfg, hotkeys);
 
   const cleanup = () => {
     hotkeys.dispose();
+    processManager.stopAll();
     cfg.tunnel?.stop();
   };
   process.on("exit", cleanup);
@@ -34,7 +37,7 @@ async function main() {
   const requireBearerAuth = createBearerAuthMiddleware(cfg.publicUrl, store);
 
   app.post("/mcp", requireBearerAuth, async (req: Request, res: Response) => {
-    const server = createMcpServer(cfg, requestApproval);
+    const server = createMcpServer(cfg, requestApproval, processManager);
     const transport = new NodeStreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     res.on("close", () => {
       transport.close();
