@@ -1,0 +1,9 @@
+name: shell
+label: Shell scripts
+description: shellcheck, shfmt, and syntax-only bash/sh/zsh -n checks
+commands:
+  - shellcheck
+  - shfmt
+  - bash -n
+  - sh -n
+  - zsh -n

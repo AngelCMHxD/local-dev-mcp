@@ -1,0 +1,17 @@
+name: c-cpp
+label: C / C++
+description: cmake --build, ctest, ninja, meson, clang-format/tidy, cppcheck
+commands:
+  - cmake --build
+  - cmake --version
+  - ctest
+  - ninja
+  - meson compile
+  - meson test
+  - clang-format
+  - clang-tidy
+  - cppcheck
+  - gcc --version
+  - g++ --version
+  - clang --version
+  - clang++ --version

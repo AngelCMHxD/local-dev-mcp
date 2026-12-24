@@ -1,0 +1,11 @@
+name: js-install-extra
+label: pnpm / yarn install
+description: install, add, remove for pnpm and yarn
+commands:
+  - pnpm install
+  - pnpm add
+  - pnpm remove
+  - pnpm i
+  - yarn install
+  - yarn add
+  - yarn remove

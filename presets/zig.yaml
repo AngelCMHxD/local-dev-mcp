@@ -1,0 +1,11 @@
+name: zig
+label: Zig
+description: zig test, build test/check, fmt, ast-check
+commands:
+  - zig test
+  - zig build test
+  - zig build check
+  - zig fmt
+  - zig check
+  - zig version
+  - zig ast-check

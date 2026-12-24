@@ -1,0 +1,7 @@
+name: dotnet-install
+label: .NET install
+description: dotnet restore, add, remove
+commands:
+  - dotnet restore
+  - dotnet add
+  - dotnet remove

@@ -1,0 +1,33 @@
+name: python
+label: Python
+description: pytest, unittest, ruff, black, mypy, pyright, build
+commands:
+  - pytest
+  - python -m pytest
+  - python3 -m pytest
+  - python -m unittest
+  - python3 -m unittest
+  - uv run pytest
+  - uv run ruff check
+  - uv run ruff format
+  - uv run mypy
+  - uv run pyright
+  - poetry run pytest
+  - poetry run ruff check
+  - poetry run ruff format
+  - poetry run mypy
+  - poetry run pyright
+  - ruff check
+  - ruff format
+  - black
+  - isort
+  - flake8
+  - pylint
+  - mypy
+  - pyright
+  - pytype
+  - python -m py_compile
+  - python3 -m py_compile
+  - uv build
+  - python -m build
+  - python3 -m build

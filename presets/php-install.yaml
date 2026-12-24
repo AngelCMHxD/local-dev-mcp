@@ -1,0 +1,9 @@
+name: php-install
+label: PHP install
+description: composer install, require, remove, update, dump-autoload
+commands:
+  - composer install
+  - composer require
+  - composer remove
+  - composer update
+  - composer dump-autoload

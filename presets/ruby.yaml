@@ -1,0 +1,17 @@
+name: ruby
+label: Ruby
+description: rspec, rubocop, minitest, standardrb, sorbet, syntax check
+commands:
+  - bundle exec rspec
+  - bundle exec rubocop
+  - bundle exec rake test
+  - bundle exec minitest
+  - bundle exec standardrb
+  - bundle exec sorbet
+  - bundle exec srb tc
+  - rspec
+  - rubocop
+  - standardrb
+  - rake test
+  - ruby -c
+  - ruby --version

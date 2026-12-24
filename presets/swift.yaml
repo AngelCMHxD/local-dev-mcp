@@ -1,0 +1,12 @@
+name: swift
+label: Swift
+description: swift test/build, package inspect, swiftlint, swiftformat
+commands:
+  - swift test
+  - swift build
+  - swift --version
+  - swift package describe
+  - swift package show-dependencies
+  - swiftlint
+  - swiftformat
+  - swift-format

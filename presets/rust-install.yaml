@@ -1,0 +1,8 @@
+name: rust-install
+label: Rust install
+description: cargo add, remove, update, fetch
+commands:
+  - cargo add
+  - cargo remove
+  - cargo update
+  - cargo fetch

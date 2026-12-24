@@ -1,0 +1,34 @@
+name: js-runners
+label: JS / TS runners & linters (extra)
+description: pnpm, yarn, deno, biome, oxlint test/build/lint/format
+commands:
+  - pnpm test
+  - pnpm run test
+  - pnpm run lint
+  - pnpm run build
+  - pnpm run typecheck
+  - pnpm run check
+  - pnpm run format
+  - yarn test
+  - yarn run test
+  - yarn run lint
+  - yarn run build
+  - yarn run typecheck
+  - yarn run check
+  - yarn run format
+  - deno test
+  - deno check
+  - deno lint
+  - deno fmt
+  - deno task test
+  - deno task lint
+  - deno task build
+  - deno task check
+  - biome check
+  - biome lint
+  - biome format
+  - oxlint
+  - npx biome
+  - bunx biome
+  - npx oxlint
+  - bunx oxlint

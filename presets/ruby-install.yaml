@@ -1,0 +1,9 @@
+name: ruby-install
+label: Ruby install
+description: bundle install, add, remove, update, check
+commands:
+  - bundle install
+  - bundle add
+  - bundle remove
+  - bundle update
+  - bundle check

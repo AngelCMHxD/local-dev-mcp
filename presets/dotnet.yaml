@@ -1,0 +1,10 @@
+name: dotnet
+label: .NET (C# / F#)
+description: dotnet test, build, format, list, info
+commands:
+  - dotnet test
+  - dotnet build
+  - dotnet format
+  - dotnet list
+  - dotnet --info
+  - dotnet --version

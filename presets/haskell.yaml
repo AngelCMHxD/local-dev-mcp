@@ -1,0 +1,16 @@
+name: haskell
+label: Haskell
+description: cabal, stack, hlint, ormolu, fourmolu
+commands:
+  - cabal test
+  - cabal build
+  - cabal check
+  - cabal v2-test
+  - cabal v2-build
+  - stack test
+  - stack build
+  - stack haddock
+  - hlint
+  - ormolu
+  - fourmolu
+  - ghc --version

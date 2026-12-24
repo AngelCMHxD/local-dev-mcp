@@ -1,0 +1,16 @@
+name: config-lint
+label: Docs & Config linters
+description: markdownlint, yamllint, taplo, buf, protolint, actionlint, cspell, typos
+commands:
+  - markdownlint
+  - markdownlint-cli2
+  - yamllint
+  - taplo check
+  - taplo fmt
+  - buf lint
+  - buf format
+  - buf breaking
+  - protolint
+  - actionlint
+  - cspell
+  - typos

@@ -1,0 +1,42 @@
+name: java-kotlin
+label: Java / Kotlin
+description: Maven, Gradle (and wrappers), ktlint, detekt
+commands:
+  - mvn test
+  - mvn compile
+  - mvn test-compile
+  - mvn verify
+  - mvn checkstyle:check
+  - mvn spotbugs:check
+  - mvn dependency:tree
+  - mvn package
+  - ./mvnw test
+  - ./mvnw compile
+  - ./mvnw test-compile
+  - ./mvnw verify
+  - ./mvnw package
+  - gradle test
+  - gradle check
+  - gradle build
+  - gradle compileJava
+  - gradle compileKotlin
+  - gradle lint
+  - gradle ktlintCheck
+  - gradle spotlessCheck
+  - gradle detekt
+  - gradle dependencies
+  - ./gradlew test
+  - ./gradlew check
+  - ./gradlew build
+  - ./gradlew compileJava
+  - ./gradlew compileKotlin
+  - ./gradlew lint
+  - ./gradlew ktlintCheck
+  - ./gradlew spotlessCheck
+  - ./gradlew detekt
+  - ./gradlew dependencies
+  - ktlint
+  - detekt
+  - javac --version
+  - java -version
+  - kotlinc -version

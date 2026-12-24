@@ -1,0 +1,15 @@
+name: scala
+label: Scala
+description: sbt, scala-cli, scalafmt, scalafix
+commands:
+  - sbt test
+  - sbt compile
+  - sbt scalafmtCheck
+  - sbt scalafmt
+  - sbt scalafix
+  - sbt check
+  - scala-cli test
+  - scala-cli compile
+  - scala-cli fmt
+  - scala-cli version
+  - scalafmt

@@ -1,0 +1,14 @@
+name: dart-flutter
+label: Dart / Flutter
+description: test, analyze, format, dry-run fix, build, doctor
+commands:
+  - dart test
+  - dart analyze
+  - dart format
+  - dart fix --dry-run
+  - dart --version
+  - flutter test
+  - flutter analyze
+  - flutter build
+  - flutter doctor
+  - flutter --version

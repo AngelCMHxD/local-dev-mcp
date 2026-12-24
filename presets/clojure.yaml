@@ -1,0 +1,13 @@
+name: clojure
+label: Clojure
+description: lein, clj/clojure test aliases, clj-kondo
+commands:
+  - lein test
+  - lein check
+  - lein compile
+  - lein cljfmt check
+  - lein eastwood
+  - lein kibit
+  - clj -M:test
+  - clojure -M:test
+  - clj-kondo

@@ -1,0 +1,11 @@
+name: lua
+label: Lua / Luau
+description: stylua, luacheck, busted, selene, luau-analyze, luac -p
+commands:
+  - stylua
+  - luacheck
+  - busted
+  - selene
+  - luau-analyze
+  - luac -p
+  - lua -v

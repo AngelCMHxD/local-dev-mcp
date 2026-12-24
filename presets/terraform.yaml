@@ -1,0 +1,13 @@
+name: terraform
+label: Terraform / OpenTofu
+description: fmt, validate, version, providers, tflint, checkov (no apply/destroy)
+commands:
+  - terraform fmt
+  - terraform validate
+  - terraform version
+  - terraform providers
+  - tofu fmt
+  - tofu validate
+  - tofu version
+  - tflint
+  - checkov

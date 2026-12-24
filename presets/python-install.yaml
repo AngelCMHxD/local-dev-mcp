@@ -1,0 +1,20 @@
+name: python-install
+label: Python install
+description: pip, uv, and poetry dependency management
+commands:
+  - pip install
+  - pip uninstall
+  - pip list
+  - pip show
+  - pip freeze
+  - python -m pip install
+  - python3 -m pip install
+  - uv sync
+  - uv add
+  - uv remove
+  - uv pip install
+  - uv pip list
+  - poetry install
+  - poetry add
+  - poetry remove
+  - poetry lock

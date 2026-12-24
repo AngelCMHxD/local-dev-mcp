@@ -1,0 +1,25 @@
+name: php
+label: PHP
+description: php -l, phpunit, pest, phpstan, psalm, phpcs, pint, composer scripts
+commands:
+  - php -l
+  - php -v
+  - phpunit
+  - pest
+  - composer test
+  - composer lint
+  - composer check
+  - composer analyse
+  - composer analyze
+  - composer validate
+  - ./vendor/bin/phpunit
+  - ./vendor/bin/pest
+  - ./vendor/bin/phpstan
+  - ./vendor/bin/psalm
+  - ./vendor/bin/phpcs
+  - ./vendor/bin/php-cs-fixer
+  - ./vendor/bin/pint
+  - phpstan
+  - psalm
+  - phpcs
+  - pint

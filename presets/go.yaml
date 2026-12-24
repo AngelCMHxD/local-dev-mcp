@@ -1,0 +1,17 @@
+name: go
+label: Go
+description: go test/vet/build/fmt/doc, golangci-lint, staticcheck
+commands:
+  - go test
+  - go vet
+  - go build
+  - go fmt
+  - go list
+  - go doc
+  - go mod tidy
+  - go mod verify
+  - go version
+  - gofmt
+  - golangci-lint run
+  - staticcheck
+  - goimports

@@ -1,0 +1,14 @@
+name: docker-read
+label: Docker (read-only)
+description: ps, images, logs, inspect, version, info, hadolint
+commands:
+  - docker ps
+  - docker images
+  - docker logs
+  - docker inspect
+  - docker version
+  - docker info
+  - docker compose ps
+  - docker compose logs
+  - docker compose version
+  - hadolint

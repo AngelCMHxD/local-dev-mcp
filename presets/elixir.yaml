@@ -1,0 +1,11 @@
+name: elixir
+label: Elixir
+description: mix test, compile, format, credo, dialyzer, check
+commands:
+  - mix test
+  - mix compile
+  - mix format
+  - mix credo
+  - mix dialyzer
+  - mix check
+  - elixir --version

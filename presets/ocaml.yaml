@@ -1,0 +1,11 @@
+name: ocaml
+label: OCaml
+description: dune build, runtest, test, fmt, check, clean
+commands:
+  - dune build
+  - dune runtest
+  - dune test
+  - dune fmt
+  - dune check
+  - dune clean
+  - ocaml --version

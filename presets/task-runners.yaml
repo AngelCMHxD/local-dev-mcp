@@ -1,0 +1,26 @@
+name: task-runners
+label: Make / Just / Task
+description: test, lint, build, check, typecheck, fmt, clean, --list
+commands:
+  - make test
+  - make lint
+  - make build
+  - make check
+  - make typecheck
+  - make fmt
+  - make format
+  - make clean
+  - just test
+  - just lint
+  - just build
+  - just check
+  - just typecheck
+  - just fmt
+  - just format
+  - just --list
+  - task test
+  - task lint
+  - task build
+  - task check
+  - task typecheck
+  - task --list

@@ -1,0 +1,17 @@
+name: rust
+label: Rust
+description: cargo check/test/build/clippy/fmt/doc, rustc info
+commands:
+  - cargo check
+  - cargo test
+  - cargo build
+  - cargo clippy
+  - cargo fmt
+  - cargo doc
+  - cargo bench
+  - cargo tree
+  - cargo metadata
+  - cargo nextest run
+  - rustc --version
+  - rustc --explain
+  - rustfmt --check

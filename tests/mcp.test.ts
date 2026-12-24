@@ -251,10 +251,20 @@ describe("command presets", () => {
   test("loads built-in presets from presets/*.yaml", () => {
     const builtIns = loadBuiltInPresets();
     const names = builtIns.map((p) => p.name);
-    expect(names).toEqual(["git-read", "git-write", "pkg-run", "pkg-install", "linters"]);
+    expect(names.slice(0, 5)).toEqual(["git-read", "git-write", "pkg-run", "pkg-install", "linters"]);
+    expect(builtIns.length).toBeGreaterThanOrEqual(36);
+    for (const preset of builtIns) {
+      expect(preset.name.length).toBeGreaterThan(0);
+      expect(preset.label.length).toBeGreaterThan(0);
+      expect(preset.commands.length).toBeGreaterThan(0);
+    }
     const pkgRun = builtIns.find((p) => p.name === "pkg-run");
     expect(pkgRun?.commands).toContain("bun test");
     expect(pkgRun?.commands).toContain("npm run typecheck");
+    const py = builtIns.find((p) => p.name === "python");
+    expect(py?.commands).toContain("pytest");
+    const rs = builtIns.find((p) => p.name === "rust");
+    expect(rs?.commands).toContain("cargo test");
   });
 });
 

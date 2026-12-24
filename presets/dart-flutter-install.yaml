@@ -1,0 +1,10 @@
+name: dart-flutter-install
+label: Dart / Flutter install
+description: dart/flutter pub get, add, remove
+commands:
+  - dart pub get
+  - dart pub add
+  - dart pub remove
+  - flutter pub get
+  - flutter pub add
+  - flutter pub remove
