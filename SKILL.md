@@ -1,6 +1,6 @@
 ---
 name: local-dev-mcp
-description: Use when working on local repositories connected via the Local Dev MCP server (list_workspaces, list_files, search_files, read_file, write_file, edit_file, delete_file, move_file, run_command) to enforce token-efficient exploration, surgical edits, and automated verification.
+description: Use when working on local repositories connected via the Local Dev MCP server (list_workspaces, list_files, search_files, read_file, read_image, write_file, edit_file, delete_file, move_file, run_command, start_process, read_process_output, stop_process) to enforce token-efficient exploration, surgical edits, and automated verification.
 ---
 
 # Local Dev MCP Coding Workflow
@@ -13,6 +13,7 @@ Follow this workflow whenever modifying or inspecting local codebases through th
 3. Use `search_files` with `include` (e.g. `"*.ts,*.tsx"`), `filesOnly: true` for broad sweeps, or `contextLines: 2` to inspect hits without extra `read_file` calls.
 4. Pass `startLine` and `endLine` to `read_file` whenever inspecting large files (`endLine: 0` reads through EOF past the default cap)—if a read is capped, follow the returned `startLine` continuation hint instead of re-reading from line 1.
 5. Batch independent read-only calls concurrently, or pass `files: [...]` to `read_file` to read up to 15 files/ranges in a single call.
+6. Use `read_image` only when you need to visually inspect a screenshot, plot, or UI asset (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`)—images consume more tokens than text, so avoid reading unrelated images.
 
 ## 2. Make Surgical Edits
 - **Read before editing:** Always read the target lines of a file before modifying it so your context is exact.
@@ -20,9 +21,10 @@ Follow this workflow whenever modifying or inspecting local codebases through th
 - **Keep refactors clean:** Use `move_file` for renames/relocations and `delete_file` to remove obsolete files rather than leaving dead code behind.
 - **Respect workspace boundaries:** Unless the server is explicitly in `full` mode, keep all paths relative to the workspace root and never attempt to read/write `.env*` files or write to `.git/`.
 
-## 3. Verify With `run_command`
+## 3. Verify With `run_command` & Background Processes
 - Before running build/test commands, check `package.json` (or the repo's build config) so you run the project's actual scripts (`bun test`, `bun run typecheck`, `npm test`, etc.).
-- After making code changes, run typechecking and relevant tests via `run_command` to confirm nothing broke.
+- After making code changes, run typechecking and relevant tests via `run_command` to confirm nothing broke. Pass `timeoutMs` (up to `300000`) for slower builds or full test suites instead of retrying timed-out runs.
+- Use `start_process` only for long-running servers/watchers that won't exit on their own. When inspecting logs, pass a small `tailLines` value (e.g. `20`–`50`) to `read_process_output` instead of pulling hundreds of lines, and always call `stop_process` when you're done.
 - If a command fails, inspect the error output, fix the root cause, and re-run verification before reporting completion.
 - If a tool call or command is denied by the user (in `review` mode) or blocked by the allowlist (in `auto` mode), do **not** retry it blindly—state what was blocked and either ask the user to run it manually or propose a safer alternative.
 
