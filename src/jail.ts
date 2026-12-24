@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { truncateText } from "./optimize.ts";
 import { MAX_OUTPUT_CHARS, type CommandPreset, type RuntimeConfig } from "./types.ts";
 
 export function getWorkspaceRoot(cfg: Pick<RuntimeConfig, "workspaces" | "defaultWorkspace">, workspaceName?: string): string {
@@ -131,7 +132,6 @@ export function isCommandInPresets(presets: Set<CommandPreset>, cmd: string, arg
   return false;
 }
 
-export function truncate(text: string): string {
-  if (text.length <= MAX_OUTPUT_CHARS) return text;
-  return `${text.slice(0, MAX_OUTPUT_CHARS)}\n\n...[truncated ${text.length - MAX_OUTPUT_CHARS} chars]`;
+export function truncate(text: string, maxChars = MAX_OUTPUT_CHARS): string {
+  return truncateText(text, maxChars, "tail");
 }

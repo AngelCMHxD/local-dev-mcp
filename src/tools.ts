@@ -10,8 +10,17 @@ import {
   isReadOnlyGit,
   resolveExistingPath,
   resolveWritablePath,
-  truncate,
 } from "./jail.ts";
+import {
+  buildSafeEnv,
+  cleanCommandOutput,
+  compileIncludeFilter,
+  GitignoreMatcher,
+  isBinaryBuffer,
+  isBinaryExtension,
+  isNoisySearchFile,
+  truncateText,
+} from "./optimize.ts";
 import {
   CMD_TIMEOUT_MS,
   IGNORED_DIRS,
@@ -24,13 +33,176 @@ import {
 const execFileAsync = promisify(execFile);
 const execAsync = promisify(exec);
 
+function formatActivityTime(): string {
+  const now = new Date();
+  const hh = String(now.getHours()).padStart(2, "0");
+  const mm = String(now.getMinutes()).padStart(2, "0");
+  const ss = String(now.getSeconds()).padStart(2, "0");
+  return `${hh}:${mm}:${ss}`;
+}
+
+function logActivity(cfg: RuntimeConfig, tool: string, detail: string, startMs: number, status?: string): void {
+  if (!cfg.activityLog) return;
+  const elapsed = Date.now() - startMs;
+  const suffix = status ? ` · ${status}` : "";
+  const isTty = Boolean(process.stdout.isTTY);
+  const ts = isTty ? `\x1b[2m[${formatActivityTime()}]\x1b[0m` : `[${formatActivityTime()}]`;
+  const tag = isTty ? `\x1b[36m${tool}\x1b[0m` : tool;
+  const ms = isTty ? `\x1b[2m(${elapsed}ms)\x1b[0m` : `(${elapsed}ms)`;
+  console.log(`${ts} ${tag} ${detail}${suffix} ${ms}`);
+}
+
+async function loadInitialGitignore(root: string, startDir: string, enabled: boolean): Promise<GitignoreMatcher> {
+  let matcher = new GitignoreMatcher();
+  if (!enabled) return matcher;
+
+  const rel = path.relative(root, startDir);
+  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+    return matcher.extendFromDir(startDir, startDir);
+  }
+
+  const dirsToCheck = [root];
+  if (rel) {
+    let acc = root;
+    for (const seg of rel.split(path.sep)) {
+      acc = path.join(acc, seg);
+      dirsToCheck.push(acc);
+    }
+  }
+  for (const d of dirsToCheck) {
+    matcher = await matcher.extendFromDir(d, root);
+  }
+  return matcher;
+}
+
+function replaceAllLiteral(source: string, find: string, replacement: string): string {
+  return source.split(find).join(replacement);
+}
+
+function replaceFirstLiteral(source: string, find: string, replacement: string): string {
+  const idx = source.indexOf(find);
+  if (idx === -1) return source;
+  return source.slice(0, idx) + replacement + source.slice(idx + find.length);
+}
+
+interface SingleEdit {
+  oldText: string;
+  newText: string;
+  replaceAll?: boolean;
+}
+
+function applyEditsToContent(
+  original: string,
+  edits: SingleEdit[]
+): { updated: string; totalReplacements: number } {
+  const usesCrlf = original.includes("\r\n");
+  let current = original;
+  let totalReplacements = 0;
+
+  for (let i = 0; i < edits.length; i++) {
+    const edit = edits[i]!;
+    if (edit.oldText.length === 0) {
+      throw new Error(`Edit #${i + 1}: oldText cannot be empty.`);
+    }
+
+    let find = edit.oldText;
+    let replacement = edit.newText;
+    let occurrences = current.split(find).length - 1;
+
+    // Tolerate LF input against CRLF files while preserving the file's original CRLF endings
+    if (occurrences === 0 && usesCrlf && !find.includes("\r\n") && find.includes("\n")) {
+      const crlfFind = find.replace(/\n/g, "\r\n");
+      const crlfOccurrences = current.split(crlfFind).length - 1;
+      if (crlfOccurrences > 0) {
+        find = crlfFind;
+        replacement = replacement.replace(/\r?\n/g, "\r\n");
+        occurrences = crlfOccurrences;
+      }
+    }
+
+    if (occurrences === 0) {
+      throw new Error(
+        edits.length === 1 ? "oldText not found in file." : `Edit #${i + 1}: oldText not found in file.`
+      );
+    }
+    if (occurrences > 1 && !edit.replaceAll) {
+      throw new Error(
+        `${edits.length === 1 ? "" : `Edit #${i + 1}: `}oldText matched ${occurrences} times. Provide more context or set replaceAll=true.`
+      );
+    }
+
+    current = edit.replaceAll
+      ? replaceAllLiteral(current, find, replacement)
+      : replaceFirstLiteral(current, find, replacement);
+    totalReplacements += occurrences;
+  }
+
+  return { updated: current, totalReplacements };
+}
+
+async function readSingleFileSlice(
+  cfg: RuntimeConfig,
+  workspace: string | undefined,
+  filePath: string,
+  startLine?: number,
+  endLine?: number
+): Promise<{ text: string; rangeLabel: string }> {
+  const target = await resolveExistingPath(cfg, workspace, filePath);
+  const stat = await fs.stat(target);
+  if (!stat.isFile()) throw new Error("Target is not a regular file.");
+  if (stat.size > MAX_FILE_BYTES) {
+    throw new Error(`File exceeds ${MAX_FILE_BYTES} byte limit (${stat.size} bytes).`);
+  }
+
+  const rawBuf = await fs.readFile(target);
+  if (isBinaryBuffer(rawBuf)) {
+    throw new Error(`Refusing to read binary file (${stat.size} bytes).`);
+  }
+
+  const lines = rawBuf.toString("utf8").split(/\r?\n/);
+  const totalLines = lines.length;
+  const start = Math.max(1, Math.min(startLine ?? 1, totalLines));
+
+  let capped = false;
+  let requestedEnd: number;
+  if (endLine !== undefined) {
+    requestedEnd = Math.min(totalLines, Math.max(start, endLine));
+  } else if (cfg.maxReadLines > 0 && totalLines - start + 1 > cfg.maxReadLines) {
+    requestedEnd = start + cfg.maxReadLines - 1;
+    capped = true;
+  } else {
+    requestedEnd = totalLines;
+  }
+
+  const slice = lines.slice(start - 1, requestedEnd).map((l, idx) => `${start + idx}: ${l}`);
+  const capHint = capped
+    ? ` · capped at ${cfg.maxReadLines} lines; pass startLine=${requestedEnd + 1} to continue`
+    : "";
+  const header = `[${filePath} · lines ${start}-${requestedEnd} of ${totalLines}${capHint}]`;
+  return {
+    text: `${header}\n${slice.join("\n")}`,
+    rangeLabel: `${start}-${requestedEnd}/${totalLines}`,
+  };
+}
+
 export function createMcpServer(cfg: RuntimeConfig, requestApproval: ApprovalFn): McpServer {
-  const server = new McpServer({ name: "local-dev-mcp", version: "2.2.0" });
+  const wsNames = [...cfg.workspaces.keys()];
+  const wsSummary =
+    wsNames.length <= 1
+      ? `default "${cfg.defaultWorkspace}"`
+      : `available: ${wsNames.join(", ")}; default "${cfg.defaultWorkspace}"`;
+
+  const server = new McpServer(
+    { name: "local-dev-mcp", version: "2.3.0" },
+    {
+      instructions: `Workspaces (${wsSummary}), mode: ${cfg.mode}. Read ranges with startLine/endLine, batch edits with edit_file.edits, filter searches with include/filesOnly.`,
+    }
+  );
 
   const workspaceField = z
     .string()
     .optional()
-    .describe(`Workspace name (defaults to "${cfg.defaultWorkspace}"). Call list_workspaces to see all.`);
+    .describe(`Workspace (${wsSummary}).`);
 
   const readAnnotations = {
     readOnlyHint: true,
@@ -44,6 +216,8 @@ export function createMcpServer(cfg: RuntimeConfig, requestApproval: ApprovalFn)
     ? { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }
     : readAnnotations;
 
+  const isToolEnabled = (name: string) => !cfg.disabledTools.has(name);
+
   async function requireWriteApproval(toolName: string, summary: string) {
     if (cfg.mode !== "review") return;
     const ok = await requestApproval(toolName, summary);
@@ -51,302 +225,547 @@ export function createMcpServer(cfg: RuntimeConfig, requestApproval: ApprovalFn)
   }
 
   // 1. list_workspaces
-  server.registerTool(
-    "list_workspaces",
-    {
-      title: "List available workspaces",
-      description: "List all named workspace folders exposed by this server.",
-      inputSchema: z.object({}),
-      annotations: readAnnotations,
-    },
-    async () => {
-      const lines = [...cfg.workspaces.keys()].map(
-        (name) => `- ${name}${name === cfg.defaultWorkspace ? " (default)" : ""}`
-      );
-      return {
-        content: [{ type: "text", text: `Mode: ${cfg.mode}\nWorkspaces:\n${lines.join("\n")}` }],
-      };
-    }
-  );
+  if (isToolEnabled("list_workspaces")) {
+    server.registerTool(
+      "list_workspaces",
+      {
+        title: "List workspaces",
+        description: "List workspace names, default workspace, and permission mode.",
+        inputSchema: z.object({}),
+        annotations: readAnnotations,
+      },
+      async () => {
+        const t0 = Date.now();
+        const lines = wsNames.map((name) => `- ${name}${name === cfg.defaultWorkspace ? " (default)" : ""}`);
+        logActivity(cfg, "list_workspaces", `${wsNames.length} workspace(s)`, t0);
+        return {
+          content: [{ type: "text", text: `Mode: ${cfg.mode}\nWorkspaces:\n${lines.join("\n")}` }],
+        };
+      }
+    );
+  }
 
   // 2. list_files
-  server.registerTool(
-    "list_files",
-    {
-      title: "List workspace files",
-      description: "List files and directories inside a subfolder.",
-      inputSchema: z.object({
-        workspace: workspaceField,
-        dir: z.string().default(".").describe("Relative directory path"),
-      }),
-      annotations: readAnnotations,
-    },
-    async ({ workspace, dir }) => {
-      const target = await resolveExistingPath(cfg, workspace, dir);
-      const entries = await fs.readdir(target, { withFileTypes: true });
-      const lines = entries
-        .filter((e) => !IGNORED_DIRS.has(e.name))
-        .slice(0, 200)
-        .map((e) => `${e.isDirectory() ? "[dir]" : "[file]"} ${e.name}`);
-      return { content: [{ type: "text", text: lines.join("\n") || "(empty directory)" }] };
-    }
-  );
+  if (isToolEnabled("list_files")) {
+    server.registerTool(
+      "list_files",
+      {
+        title: "List workspace files",
+        description: "List directory entries (optionally recursive via depth). Skips ignored dirs and .gitignore.",
+        inputSchema: z.object({
+          workspace: workspaceField,
+          dir: z.string().default(".").describe("Relative directory"),
+          depth: z.number().int().min(1).max(5).default(1).describe("Tree depth (1-5)"),
+          maxEntries: z.number().int().min(1).max(500).default(200).describe("Max entries"),
+        }),
+        annotations: readAnnotations,
+      },
+      async ({ workspace, dir, depth, maxEntries }) => {
+        const t0 = Date.now();
+        const target = await resolveExistingPath(cfg, workspace, dir);
+        const root = getWorkspaceRoot(cfg, workspace);
+        const initialMatcher = await loadInitialGitignore(root, target, cfg.respectGitignore);
 
-  // 3. search_files
-  server.registerTool(
-    "search_files",
-    {
-      title: "Search text/regex in files",
-      description: "Search for a text or regex pattern across files and return file:line matches.",
-      inputSchema: z.object({
-        workspace: workspaceField,
-        pattern: z.string().describe("Text or regex pattern to search for"),
-        dir: z.string().default(".").describe("Subdirectory to search in"),
-        isRegex: z.boolean().default(false),
-        maxResults: z.number().int().min(1).max(100).default(40),
-      }),
-      annotations: readAnnotations,
-    },
-    async ({ workspace, pattern, dir, isRegex, maxResults }) => {
-      const startDir = await resolveExistingPath(cfg, workspace, dir);
-      const root = getWorkspaceRoot(cfg, workspace);
-      const regex = isRegex ? new RegExp(pattern, "i") : null;
-      const needle = pattern.toLowerCase();
-      const matches: string[] = [];
+        const lines: string[] = [];
+        let omitted = 0;
 
-      async function walk(current: string) {
-        if (matches.length >= maxResults) return;
-        const entries = await fs.readdir(current, { withFileTypes: true });
-        for (const e of entries) {
-          if (matches.length >= maxResults) break;
-          if (IGNORED_DIRS.has(e.name)) continue;
-          const full = path.join(current, e.name);
-          if (e.isDirectory()) {
-            await walk(full);
-          } else if (e.isFile()) {
-            const stat = await fs.stat(full);
-            if (stat.size > MAX_FILE_BYTES) continue;
-            const text = await fs.readFile(full, "utf8");
-            if (text.includes("\0")) continue;
-            const lines = text.split(/\r?\n/);
-            for (let i = 0; i < lines.length; i++) {
-              const line = lines[i]!;
-              const hit = regex ? regex.test(line) : line.toLowerCase().includes(needle);
-              if (hit) {
-                const rel = path.relative(root, full);
-                matches.push(`${rel}:${i + 1}: ${line.trim().slice(0, 160)}`);
-                if (matches.length >= maxResults) break;
-              }
+        async function walk(current: string, currentDepth: number, matcher: GitignoreMatcher) {
+          const entries = await fs.readdir(current, { withFileTypes: true });
+          entries.sort((a, b) => {
+            if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
+            return a.name.localeCompare(b.name);
+          });
+
+          const indent = "  ".repeat(currentDepth - 1);
+          for (const e of entries) {
+            if (IGNORED_DIRS.has(e.name)) continue;
+            const full = path.join(current, e.name);
+            const relPosix = path.relative(root, full).replace(/\\/g, "/");
+            const isDir = e.isDirectory();
+            if (cfg.respectGitignore && !relPosix.startsWith("..") && matcher.isIgnored(relPosix, isDir)) {
+              continue;
+            }
+
+            if (lines.length >= maxEntries) {
+              omitted++;
+              continue;
+            }
+
+            if (cfg.compactOutput) {
+              lines.push(`${indent}${e.name}${isDir ? "/" : ""}`);
+            } else {
+              lines.push(`${indent}${isDir ? "[dir]" : "[file]"} ${e.name}`);
+            }
+
+            if (isDir && currentDepth < depth) {
+              const childMatcher = cfg.respectGitignore
+                ? await matcher.extendFromDir(full, root)
+                : matcher;
+              await walk(full, currentDepth + 1, childMatcher);
             }
           }
         }
-      }
 
-      await walk(startDir);
-      return {
-        content: [{ type: "text", text: matches.join("\n") || "No matches found." }],
-      };
-    }
-  );
-
-  // 4. read_file (with line-range slicing)
-  server.registerTool(
-    "read_file",
-    {
-      title: "Read file (supports line range)",
-      description:
-        "Read a UTF-8 file with line numbers. Pass startLine and endLine to read only a specific slice and save tokens.",
-      inputSchema: z.object({
-        workspace: workspaceField,
-        filePath: z.string().describe("File path"),
-        startLine: z.number().int().min(1).optional().describe("1-based start line"),
-        endLine: z.number().int().min(1).optional().describe("1-based inclusive end line"),
-      }),
-      annotations: readAnnotations,
-    },
-    async ({ workspace, filePath, startLine, endLine }) => {
-      const target = await resolveExistingPath(cfg, workspace, filePath);
-      const stat = await fs.stat(target);
-      if (!stat.isFile()) throw new Error("Target is not a regular file.");
-      if (stat.size > MAX_FILE_BYTES) {
-        throw new Error(`File exceeds ${MAX_FILE_BYTES} byte limit (${stat.size} bytes).`);
+        await walk(target, 1, initialMatcher);
+        if (omitted > 0) lines.push(`...[+${omitted} more entries omitted]`);
+        logActivity(cfg, "list_files", `${dir} (depth=${depth}, ${lines.length} entries)`, t0);
+        return { content: [{ type: "text", text: truncateText(lines.join("\n") || "(empty directory)", cfg.maxOutputChars) }] };
       }
-      const lines = (await fs.readFile(target, "utf8")).split(/\r?\n/);
-      const start = Math.max(1, startLine ?? 1);
-      const end = Math.min(lines.length, endLine ?? lines.length);
-      const slice = lines.slice(start - 1, end).map((l, idx) => `${start + idx}: ${l}`);
-      const header = `[${filePath} · lines ${start}-${end} of ${lines.length}]`;
-      return { content: [{ type: "text", text: truncate(`${header}\n${slice.join("\n")}`) }] };
-    }
-  );
+    );
+  }
+
+  // 3. search_files
+  if (isToolEnabled("search_files")) {
+    server.registerTool(
+      "search_files",
+      {
+        title: "Search in files",
+        description: "Search text/regex across files. Supports glob include, filesOnly summary, and contextLines.",
+        inputSchema: z.object({
+          workspace: workspaceField,
+          pattern: z.string().describe("Text or regex pattern"),
+          dir: z.string().default(".").describe("Subdirectory"),
+          isRegex: z.boolean().default(false),
+          include: z.string().optional().describe("Comma-separated glob filter (e.g. \"*.ts,*.tsx\")"),
+          filesOnly: z.boolean().default(false).describe("Return matching file paths and counts only"),
+          contextLines: z.number().int().min(0).max(5).default(0).describe("Context lines around matches"),
+          maxResults: z.number().int().min(1).max(100).default(40),
+        }),
+        annotations: readAnnotations,
+      },
+      async ({ workspace, pattern, dir, isRegex, include, filesOnly, contextLines, maxResults }) => {
+        const t0 = Date.now();
+        const startDir = await resolveExistingPath(cfg, workspace, dir);
+        const root = getWorkspaceRoot(cfg, workspace);
+        const initialMatcher = await loadInitialGitignore(root, startDir, cfg.respectGitignore);
+        const includeFilter = compileIncludeFilter(include);
+        const regex = isRegex ? new RegExp(pattern, "i") : null;
+        const needle = pattern.toLowerCase();
+
+        interface FileHits {
+          rel: string;
+          totalHits: number;
+          lines: string[];
+          flatMatches: string[];
+        }
+
+        const grouped: FileHits[] = [];
+        let totalCollected = 0;
+
+        async function walk(current: string, matcher: GitignoreMatcher) {
+          if (totalCollected >= maxResults) return;
+          const entries = await fs.readdir(current, { withFileTypes: true });
+          for (const e of entries) {
+            if (totalCollected >= maxResults) break;
+            if (IGNORED_DIRS.has(e.name)) continue;
+            const full = path.join(current, e.name);
+            const relPosix = path.relative(root, full).replace(/\\/g, "/");
+            const isDir = e.isDirectory();
+
+            if (cfg.respectGitignore && !relPosix.startsWith("..") && matcher.isIgnored(relPosix, isDir)) {
+              continue;
+            }
+
+            if (isDir) {
+              const childMatcher = cfg.respectGitignore
+                ? await matcher.extendFromDir(full, root)
+                : matcher;
+              await walk(full, childMatcher);
+            } else if (e.isFile()) {
+              if (isBinaryExtension(e.name) || isNoisySearchFile(e.name)) continue;
+              if (includeFilter && !includeFilter(relPosix)) continue;
+
+              const stat = await fs.stat(full);
+              if (stat.size > MAX_FILE_BYTES) continue;
+
+              const buf = await fs.readFile(full);
+              if (isBinaryBuffer(buf)) continue;
+
+              const text = buf.toString("utf8");
+              const fileLines = text.split(/\r?\n/);
+              const hitIndices: number[] = [];
+
+              for (let i = 0; i < fileLines.length; i++) {
+                const line = fileLines[i]!;
+                const hit = regex ? regex.test(line) : line.toLowerCase().includes(needle);
+                if (hit) {
+                  hitIndices.push(i);
+                  if (!filesOnly && totalCollected + hitIndices.length >= maxResults) break;
+                }
+              }
+
+              if (hitIndices.length === 0) continue;
+
+              if (filesOnly) {
+                grouped.push({ rel: relPosix, totalHits: hitIndices.length, lines: [], flatMatches: [] });
+                totalCollected++;
+                continue;
+              }
+
+              totalCollected += hitIndices.length;
+              const hitSet = new Set(hitIndices);
+              const renderedLines: string[] = [];
+              const flatMatches: string[] = [];
+
+              if (contextLines > 0) {
+                const ranges: Array<[number, number]> = [];
+                for (const idx of hitIndices) {
+                  const s = Math.max(0, idx - contextLines);
+                  const end = Math.min(fileLines.length - 1, idx + contextLines);
+                  const prev = ranges[ranges.length - 1];
+                  if (prev && s <= prev[1] + 1) {
+                    prev[1] = Math.max(prev[1], end);
+                  } else {
+                    ranges.push([s, end]);
+                  }
+                }
+                for (let r = 0; r < ranges.length; r++) {
+                  if (r > 0) renderedLines.push("  --");
+                  const [s, end] = ranges[r]!;
+                  for (let idx = s; idx <= end; idx++) {
+                    const sep = hitSet.has(idx) ? ":" : "-";
+                    const snippet = fileLines[idx]!.trim().slice(0, 160);
+                    renderedLines.push(`  ${idx + 1}${sep} ${snippet}`);
+                    flatMatches.push(`${relPosix}:${idx + 1}${sep} ${snippet}`);
+                  }
+                }
+              } else {
+                for (const idx of hitIndices) {
+                  const snippet = fileLines[idx]!.trim().slice(0, 160);
+                  renderedLines.push(`  ${idx + 1}: ${snippet}`);
+                  flatMatches.push(`${relPosix}:${idx + 1}: ${snippet}`);
+                }
+              }
+
+              grouped.push({
+                rel: relPosix,
+                totalHits: hitIndices.length,
+                lines: renderedLines,
+                flatMatches,
+              });
+            }
+          }
+        }
+
+        await walk(startDir, initialMatcher);
+
+        let output: string;
+        if (grouped.length === 0) {
+          output = "No matches found.";
+        } else if (filesOnly) {
+          output = grouped.map((g) => `${g.rel} (${g.totalHits})`).join("\n");
+        } else if (cfg.compactOutput) {
+          output = grouped.map((g) => `${g.rel}:\n${g.lines.join("\n")}`).join("\n");
+        } else {
+          output = grouped.flatMap((g) => g.flatMatches).join("\n");
+        }
+
+        if (totalCollected >= maxResults) {
+          output += `\n...[stopped at ${maxResults} ${filesOnly ? "files" : "matches"}; narrow with dir or include]`;
+        }
+
+        logActivity(
+          cfg,
+          "search_files",
+          `"${pattern.slice(0, 32)}" in ${dir}${include ? ` (${include})` : ""} -> ${totalCollected} hit(s)`,
+          t0
+        );
+        return {
+          content: [{ type: "text", text: truncateText(output, cfg.maxOutputChars) }],
+        };
+      }
+    );
+  }
+
+  // 4. read_file (with configurable default line cap & slicing)
+  if (isToolEnabled("read_file")) {
+    server.registerTool(
+      "read_file",
+      {
+        title: "Read file",
+        description:
+          "Read UTF-8 file with line numbers. Pass startLine/endLine to slice." +
+          (cfg.maxReadLines > 0 ? ` Default cap: ${cfg.maxReadLines} lines unless endLine is set.` : ""),
+        inputSchema: z.object({
+          workspace: workspaceField,
+          filePath: z.string().describe("File path"),
+          startLine: z.number().int().min(1).optional().describe("1-based start"),
+          endLine: z.number().int().min(1).optional().describe("1-based inclusive end"),
+        }),
+        annotations: readAnnotations,
+      },
+      async ({ workspace, filePath, startLine, endLine }) => {
+        const t0 = Date.now();
+        const { text, rangeLabel } = await readSingleFileSlice(cfg, workspace, filePath, startLine, endLine);
+        logActivity(cfg, "read_file", `${filePath} (${rangeLabel})`, t0);
+        return { content: [{ type: "text", text: truncateText(text, cfg.maxOutputChars) }] };
+      }
+    );
+  }
+
+  // 4b. read_files (opt-in batch reader via --batch-tools / MCP_BATCH_TOOLS=1)
+  if (cfg.batchTools && isToolEnabled("read_files")) {
+    server.registerTool(
+      "read_files",
+      {
+        title: "Read multiple files",
+        description: "Read up to 15 files or line ranges in a single call to save round-trips.",
+        inputSchema: z.object({
+          workspace: workspaceField,
+          files: z
+            .array(
+              z.object({
+                filePath: z.string(),
+                workspace: z.string().optional(),
+                startLine: z.number().int().min(1).optional(),
+                endLine: z.number().int().min(1).optional(),
+              })
+            )
+            .min(1)
+            .max(15)
+            .describe("Files to read"),
+        }),
+        annotations: readAnnotations,
+      },
+      async ({ workspace, files }) => {
+        const t0 = Date.now();
+        const results = await Promise.all(
+          files.map(async (item) => {
+            try {
+              const { text } = await readSingleFileSlice(
+                cfg,
+                item.workspace ?? workspace,
+                item.filePath,
+                item.startLine,
+                item.endLine
+              );
+              return text;
+            } catch (err) {
+              return `[${item.filePath} · ERROR: ${(err as Error).message}]`;
+            }
+          })
+        );
+        logActivity(cfg, "read_files", `${files.length} file(s)`, t0);
+        return { content: [{ type: "text", text: truncateText(results.join("\n\n"), cfg.maxOutputChars) }] };
+      }
+    );
+  }
 
   // 5. write_file
-  server.registerTool(
-    "write_file",
-    {
-      title: "Create or overwrite file",
-      description: "Create a new file or overwrite an entire file.",
-      inputSchema: z.object({
-        workspace: workspaceField,
-        filePath: z.string(),
-        content: z.string(),
-      }),
-      annotations: writeAnnotations,
-    },
-    async ({ workspace, filePath, content }) => {
-      if (Buffer.byteLength(content, "utf8") > MAX_FILE_BYTES) {
-        throw new Error(`Write exceeds ${MAX_FILE_BYTES} byte limit.`);
+  if (isToolEnabled("write_file")) {
+    server.registerTool(
+      "write_file",
+      {
+        title: "Write file",
+        description: "Create a new file or overwrite an entire file.",
+        inputSchema: z.object({
+          workspace: workspaceField,
+          filePath: z.string(),
+          content: z.string(),
+        }),
+        annotations: writeAnnotations,
+      },
+      async ({ workspace, filePath, content }) => {
+        const t0 = Date.now();
+        if (Buffer.byteLength(content, "utf8") > MAX_FILE_BYTES) {
+          throw new Error(`Write exceeds ${MAX_FILE_BYTES} byte limit.`);
+        }
+        const target = await resolveWritablePath(cfg, workspace, filePath);
+        await requireWriteApproval("write_file", `write_file ${filePath} (${content.length} chars)`);
+        await fs.mkdir(path.dirname(target), { recursive: true });
+        await fs.writeFile(target, content, "utf8");
+        logActivity(cfg, "write_file", `${filePath} (${content.length} chars)`, t0);
+        return { content: [{ type: "text", text: `Wrote ${filePath}` }] };
       }
-      const target = await resolveWritablePath(cfg, workspace, filePath);
-      await requireWriteApproval("write_file", `write_file ${filePath} (${content.length} chars)`);
-      await fs.mkdir(path.dirname(target), { recursive: true });
-      await fs.writeFile(target, content, "utf8");
-      return { content: [{ type: "text", text: `Wrote ${filePath}` }] };
-    }
-  );
+    );
+  }
 
-  // 6. edit_file (targeted search & replace)
-  server.registerTool(
-    "edit_file",
-    {
-      title: "Edit file via search-and-replace",
-      description: "Replace an exact snippet (oldText) with newText in an existing file.",
-      inputSchema: z.object({
-        workspace: workspaceField,
-        filePath: z.string(),
-        oldText: z.string().describe("Exact text to find (must match uniquely unless replaceAll=true)"),
-        newText: z.string().describe("Replacement text"),
-        replaceAll: z.boolean().default(false),
-      }),
-      annotations: writeAnnotations,
-    },
-    async ({ workspace, filePath, oldText, newText, replaceAll }) => {
-      const target = await resolveWritablePath(cfg, workspace, filePath);
-      const current = await fs.readFile(target, "utf8");
-      const occurrences = current.split(oldText).length - 1;
-      if (occurrences === 0) throw new Error("oldText not found in file.");
-      if (occurrences > 1 && !replaceAll) {
-        throw new Error(`oldText matched ${occurrences} times. Provide more context or set replaceAll=true.`);
+  // 6. edit_file (single or atomic multi-edit search & replace)
+  if (isToolEnabled("edit_file")) {
+    server.registerTool(
+      "edit_file",
+      {
+        title: "Edit file",
+        description: "Search-and-replace in an existing file. Pass oldText+newText, or edits[] for atomic batch edits.",
+        inputSchema: z.object({
+          workspace: workspaceField,
+          filePath: z.string(),
+          oldText: z.string().optional().describe("Exact text to find (unique unless replaceAll=true)"),
+          newText: z.string().optional().describe("Replacement text"),
+          replaceAll: z.boolean().default(false),
+          edits: z
+            .array(
+              z.object({
+                oldText: z.string(),
+                newText: z.string(),
+                replaceAll: z.boolean().default(false),
+              })
+            )
+            .min(1)
+            .optional()
+            .describe("Atomic list of edits applied in order"),
+        }),
+        annotations: writeAnnotations,
+      },
+      async ({ workspace, filePath, oldText, newText, replaceAll, edits }) => {
+        const t0 = Date.now();
+        let editList: SingleEdit[];
+        if (edits && edits.length > 0) {
+          editList = edits;
+        } else if (oldText !== undefined && newText !== undefined) {
+          editList = [{ oldText, newText, replaceAll }];
+        } else {
+          throw new Error("Provide either oldText + newText or a non-empty edits array.");
+        }
+
+        const target = await resolveWritablePath(cfg, workspace, filePath);
+        const current = await fs.readFile(target, "utf8");
+        const { updated, totalReplacements } = applyEditsToContent(current, editList);
+
+        await requireWriteApproval(
+          "edit_file",
+          `edit_file ${filePath} (${editList.length} edit(s), ${totalReplacements} match(es))`
+        );
+        await fs.writeFile(target, updated, "utf8");
+        logActivity(cfg, "edit_file", `${filePath} (${totalReplacements} replacement(s))`, t0);
+        return { content: [{ type: "text", text: `Edited ${filePath} (${totalReplacements} replacement(s))` }] };
       }
-      await requireWriteApproval("edit_file", `edit_file ${filePath} (${occurrences} match(es))`);
-      const updated = replaceAll
-        ? current.split(oldText).join(newText)
-        : current.replace(oldText, newText);
-      await fs.writeFile(target, updated, "utf8");
-      return { content: [{ type: "text", text: `Edited ${filePath} (${occurrences} replacement(s))` }] };
-    }
-  );
+    );
+  }
 
   // 7. delete_file
-  server.registerTool(
-    "delete_file",
-    {
-      title: "Delete file",
-      description: "Delete a single file.",
-      inputSchema: z.object({
-        workspace: workspaceField,
-        filePath: z.string(),
-      }),
-      annotations: writeAnnotations,
-    },
-    async ({ workspace, filePath }) => {
-      const target = await resolveWritablePath(cfg, workspace, filePath);
-      await requireWriteApproval("delete_file", `delete_file ${filePath}`);
-      await fs.unlink(target);
-      return { content: [{ type: "text", text: `Deleted ${filePath}` }] };
-    }
-  );
+  if (isToolEnabled("delete_file")) {
+    server.registerTool(
+      "delete_file",
+      {
+        title: "Delete file",
+        description: "Delete a single file.",
+        inputSchema: z.object({
+          workspace: workspaceField,
+          filePath: z.string(),
+        }),
+        annotations: writeAnnotations,
+      },
+      async ({ workspace, filePath }) => {
+        const t0 = Date.now();
+        const target = await resolveWritablePath(cfg, workspace, filePath);
+        await requireWriteApproval("delete_file", `delete_file ${filePath}`);
+        await fs.unlink(target);
+        logActivity(cfg, "delete_file", filePath, t0);
+        return { content: [{ type: "text", text: `Deleted ${filePath}` }] };
+      }
+    );
+  }
 
   // 8. move_file
-  server.registerTool(
-    "move_file",
-    {
-      title: "Move or rename file",
-      description: "Move or rename a file within the workspace.",
-      inputSchema: z.object({
-        workspace: workspaceField,
-        fromPath: z.string(),
-        toPath: z.string(),
-      }),
-      annotations: writeAnnotations,
-    },
-    async ({ workspace, fromPath, toPath }) => {
-      const src = await resolveWritablePath(cfg, workspace, fromPath);
-      const dst = await resolveWritablePath(cfg, workspace, toPath);
-      await requireWriteApproval("move_file", `move_file ${fromPath} -> ${toPath}`);
-      await fs.mkdir(path.dirname(dst), { recursive: true });
-      await fs.rename(src, dst);
-      return { content: [{ type: "text", text: `Moved ${fromPath} -> ${toPath}` }] };
-    }
-  );
+  if (isToolEnabled("move_file")) {
+    server.registerTool(
+      "move_file",
+      {
+        title: "Move or rename file",
+        description: "Move or rename a file within the workspace.",
+        inputSchema: z.object({
+          workspace: workspaceField,
+          fromPath: z.string(),
+          toPath: z.string(),
+        }),
+        annotations: writeAnnotations,
+      },
+      async ({ workspace, fromPath, toPath }) => {
+        const t0 = Date.now();
+        const src = await resolveWritablePath(cfg, workspace, fromPath);
+        const dst = await resolveWritablePath(cfg, workspace, toPath);
+        await requireWriteApproval("move_file", `move_file ${fromPath} -> ${toPath}`);
+        await fs.mkdir(path.dirname(dst), { recursive: true });
+        await fs.rename(src, dst);
+        logActivity(cfg, "move_file", `${fromPath} -> ${toPath}`, t0);
+        return { content: [{ type: "text", text: `Moved ${fromPath} -> ${toPath}` }] };
+      }
+    );
+  }
 
   // 9. run_command
-  server.registerTool(
-    "run_command",
-    {
-      title: "Run terminal command",
-      description:
-        "Run a command in the workspace. Governed by server permission mode (Review / Auto / Turbo / Full).",
-      inputSchema: z.object({
-        workspace: workspaceField,
-        command: z.string().describe("Executable name (or full shell command in turbo/full mode)"),
-        args: z.array(z.string()).default([]).describe("Command arguments"),
-        cwd: z.string().default(".").describe("Working directory"),
-      }),
-      annotations: writeAnnotations,
-    },
-    async ({ workspace, command, args, cwd }) => {
-      const safeCwd = await resolveExistingPath(cfg, workspace, cwd);
-      const displayCmd = [command, ...args].join(" ");
-      const safeEnv: NodeJS.ProcessEnv =
-        cfg.mode === "full"
-          ? process.env
-          : {
-              PATH: process.env.PATH,
-              HOME: process.env.HOME,
-              NODE_ENV: process.env.NODE_ENV ?? "development",
-              CI: "true",
-              ...(process.env.SSH_AUTH_SOCK ? { SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK } : {}),
-            };
+  if (isToolEnabled("run_command")) {
+    server.registerTool(
+      "run_command",
+      {
+        title: "Run command",
+        description: "Run a workspace command (mode: review/auto/turbo/full).",
+        inputSchema: z.object({
+          workspace: workspaceField,
+          command: z.string().describe("Executable (or shell command in turbo/full)"),
+          args: z.array(z.string()).default([]).describe("Arguments"),
+          cwd: z.string().default(".").describe("Working directory"),
+        }),
+        annotations: writeAnnotations,
+      },
+      async ({ workspace, command, args, cwd }) => {
+        const t0 = Date.now();
+        const safeCwd = await resolveExistingPath(cfg, workspace, cwd);
+        const displayCmd = [command, ...args].join(" ");
+        const safeEnv = buildSafeEnv(cfg.mode, cfg.stripAnsi);
 
-      if (cfg.mode === "review") {
-        if (!isReadOnlyGit(command, args)) {
-          const ok = await requestApproval(`cmd:${command}`, `run_command: ${displayCmd}`);
-          if (!ok) throw new Error(`Command denied by user: ${displayCmd}`);
+        if (cfg.mode === "review") {
+          if (!isReadOnlyGit(command, args)) {
+            const ok = await requestApproval(`cmd:${command}`, `run_command: ${displayCmd}`);
+            if (!ok) throw new Error(`Command denied by user: ${displayCmd}`);
+          }
+        } else if (cfg.mode === "auto") {
+          if (!isCommandInPresets(cfg.presets, command, args)) {
+            const ok = await requestApproval(`cmd:${command}`, `Unlisted command: ${displayCmd}`);
+            if (!ok) throw new Error(`Command "${displayCmd}" not in allowlist and was denied.`);
+          }
         }
-      } else if (cfg.mode === "auto") {
-        if (!isCommandInPresets(cfg.presets, command, args)) {
-          const ok = await requestApproval(`cmd:${command}`, `Unlisted command: ${displayCmd}`);
-          if (!ok) throw new Error(`Command "${displayCmd}" not in allowlist and was denied.`);
+
+        try {
+          const useShell = cfg.mode === "turbo" || cfg.mode === "full";
+          const { stdout, stderr } = useShell
+            ? await execAsync(displayCmd, {
+                cwd: safeCwd,
+                timeout: CMD_TIMEOUT_MS,
+                maxBuffer: 512 * 1024,
+                env: safeEnv,
+              })
+            : await execFileAsync(command, args, {
+                cwd: safeCwd,
+                shell: false,
+                timeout: CMD_TIMEOUT_MS,
+                maxBuffer: 512 * 1024,
+                env: safeEnv,
+              });
+
+          const rawCombined = [stdout, stderr ? `\n[stderr]\n${stderr}` : ""].join("").trim();
+          const cleaned = cleanCommandOutput(rawCombined, cfg.stripAnsi);
+          logActivity(cfg, "run_command", displayCmd.slice(0, 80), t0, "exit 0");
+          return {
+            content: [
+              {
+                type: "text",
+                text: truncateText(cleaned || "(exit 0, no output)", cfg.maxOutputChars, "middle"),
+              },
+            ],
+          };
+        } catch (err) {
+          const e = err as ExecError;
+          const out = cleanCommandOutput(e.stdout ?? "", cfg.stripAnsi).trim();
+          const errOut = cleanCommandOutput(e.stderr ?? "", cfg.stripAnsi).trim();
+          const exitLabel = e.killed ? "timeout" : String(e.code ?? e.signal ?? "error");
+
+          // Avoid duplicating stderr: Node's exec/execFile already embeds stderr into e.message
+          const parts: string[] = [`Command failed (exit ${exitLabel}):`];
+          if (out) parts.push(out);
+          if (errOut) parts.push(out ? `[stderr]\n${errOut}` : errOut);
+          if (!out && !errOut) parts.push(cleanCommandOutput(e.message, cfg.stripAnsi).trim());
+
+          logActivity(cfg, "run_command", displayCmd.slice(0, 80), t0, `exit ${exitLabel}`);
+          return {
+            content: [{ type: "text", text: truncateText(parts.join("\n"), cfg.maxOutputChars, "middle") }],
+            isError: true,
+          };
         }
       }
-
-      try {
-        const useShell = cfg.mode === "turbo" || cfg.mode === "full";
-        const { stdout, stderr } = useShell
-          ? await execAsync(displayCmd, {
-              cwd: safeCwd,
-              timeout: CMD_TIMEOUT_MS,
-              maxBuffer: 512 * 1024,
-              env: safeEnv,
-            })
-          : await execFileAsync(command, args, {
-              cwd: safeCwd,
-              shell: false,
-              timeout: CMD_TIMEOUT_MS,
-              maxBuffer: 512 * 1024,
-              env: safeEnv,
-            });
-
-        const combined = [stdout, stderr ? `\n[stderr]\n${stderr}` : ""].join("").trim();
-        return { content: [{ type: "text", text: truncate(combined || "(exit 0, no output)") }] };
-      } catch (err) {
-        const e = err as ExecError;
-        const combined = [e.stdout ?? "", e.stderr ?? "", e.message].join("\n").trim();
-        return { content: [{ type: "text", text: truncate(`Command failed:\n${combined}`) }], isError: true };
-      }
-    }
-  );
+    );
+  }
 
   return server;
 }

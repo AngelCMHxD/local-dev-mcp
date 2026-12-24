@@ -11,7 +11,7 @@ A local Model Context Protocol (MCP) server that gives any Streamable HTTP MCP c
 - **Multi-workspace folder jail:** Expose one or more named directories with symlink/traversal blocking and write protection.
 - **Four permission modes:** Choose between `review`, `auto`, `turbo`, and `full` (unrestricted) at startup.
 - **Interactive TUI + headless mode:** Configure via prompts on boot, or pass CLI flags / `.env` variables with `--yes` to run programmatically.
-- **Token-optimized toolset:** 9 tools including regex search, line-sliced file reads, and targeted search-and-replace edits.
+- **Token- & call-optimized toolset:** 9 lean core tools (plus opt-in `read_files` batching) featuring recursive `.gitignore`-aware trees, grouped regex/glob search, line-capped reads, atomic multi-edits, ANSI-stripped head+tail command output, and a live terminal activity log—all configurable.
 
 ## Quick Start
 
@@ -83,14 +83,15 @@ All permission checks are enforced locally by the server (Gemini Web browser pro
 | Tool | Description |
 | :--- | :--- |
 | `list_workspaces` | List configured workspace names, default workspace, and active permission mode. |
-| `list_files` | List files and directories inside a subfolder (skips `node_modules`, `.git`, `dist`, etc.). |
-| `search_files` | Search for a text or regex pattern across files and return `file:line` matches. |
-| `read_file` | Read a UTF-8 file with line numbers; supports `startLine` and `endLine` slicing. |
+| `list_files` | List directory entries (supports recursive `depth` 1–5, `maxEntries`, compact tree format, and `.gitignore`). |
+| `search_files` | Search text/regex across files with grouped output, `include` glob filters, `filesOnly` counts, and `contextLines`; skips binaries, lockfiles, and `.gitignore`. |
+| `read_file` | Read a UTF-8 file with line numbers, `startLine`/`endLine` slicing, binary rejection, and a configurable default line cap (`--max-read-lines`). |
+| `read_files` *(opt-in)* | Batch-read up to 15 files/ranges in one call. Disabled by default to avoid extra tool schema tokens; enable via `--batch-tools` or `MCP_BATCH_TOOLS=1`. |
 | `write_file` | Create a new file or overwrite an existing file. |
-| `edit_file` | Targeted search-and-replace (`oldText` → `newText`) with uniqueness check. |
+| `edit_file` | Targeted search-and-replace (`oldText` → `newText`) or atomic multi-edit (`edits[]`), with CRLF tolerance and uniqueness checks. |
 | `delete_file` | Delete a single file. |
 | `move_file` | Move or rename a file within a workspace. |
-| `run_command` | Execute a command governed by the active permission mode. |
+| `run_command` | Execute a command governed by the active permission mode, with ANSI/progress cleanup, deduplicated stderr on errors, and head+tail truncation. |
 
 ## Configuration
 
@@ -106,6 +107,14 @@ All permission checks are enforced locally by the server (Gemini Web browser pro
 | `--unsafe` | Required alongside `--mode=full` in headless mode. |
 | `--revoke-all` | Clear all saved OAuth sessions on boot. |
 | `--browser-prompts` | Advertise write/command tools with `destructiveHint: true` to trigger client-side popups. |
+| `--max-read-lines=<n>` | Default line cap for `read_file` when `endLine` is omitted (`0` disables cap; default: `250`). |
+| `--max-output-chars=<n>` | Max response characters before truncation (min `500`; default: `24000`). |
+| `--batch-tools` / `--no-batch-tools` | Register opt-in `read_files` batch tool (default: off to minimize per-turn tool schema tokens). |
+| `--no-gitignore` / `--gitignore` | Toggle `.gitignore` filtering in `list_files` and `search_files` (default: on). |
+| `--no-compact` / `--compact` | Toggle compact tree & grouped search output vs. legacy flat format (default: on). |
+| `--no-strip-ansi` / `--strip-ansi` | Toggle ANSI escape & `\r` progress bar cleanup + `NO_COLOR=1` in `run_command` (default: on). |
+| `--no-activity-log` / `--activity-log` | Toggle real-time per-tool activity log in the server terminal (default: on). |
+| `--disable-tools=<list>` | Comma-separated tool names to hide from MCP registration (e.g. `delete_file,move_file`). |
 
 ### Environment Variables
 
@@ -120,6 +129,14 @@ Bun automatically loads `.env` files in the project root:
 - `MCP_UNSAFE=1` — Allow `full` mode in headless boot.
 - `MCP_FORCE_PAIR=1` — Mint a new one-time pairing code in headless mode even if sessions exist.
 - `MCP_BROWSER_PROMPTS=1` — Same as `--browser-prompts`.
+- `MCP_MAX_READ_LINES` — Same as `--max-read-lines` (`0` = unlimited, default: `250`).
+- `MCP_MAX_OUTPUT_CHARS` — Same as `--max-output-chars` (default: `24000`).
+- `MCP_BATCH_TOOLS=1` — Enable opt-in `read_files` batch tool.
+- `MCP_RESPECT_GITIGNORE=0` — Disable `.gitignore` filtering.
+- `MCP_COMPACT_OUTPUT=0` — Revert to legacy flat output for `list_files`/`search_files`.
+- `MCP_STRIP_ANSI=0` — Keep raw ANSI escape sequences in `run_command`.
+- `MCP_ACTIVITY_LOG=0` — Disable live terminal activity log.
+- `MCP_DISABLE_TOOLS` — Comma-separated tool names to omit from registration.
 
 ## Project Structure
 
@@ -131,11 +148,12 @@ Bun automatically loads `.env` files in the project root:
 │   ├── auth.ts        # AuthStore (.mcp-tokens.json), OAuth 2.1 routes & Bearer middleware
 │   ├── config.ts      # CLI flag parsing, workspace loader & .mcp-config.json persistence
 │   ├── jail.ts        # Multi-workspace path/symlink jail & command preset validator
-│   ├── tools.ts       # MCP tool registrations
+│   ├── optimize.ts    # Output cleanup, head+tail truncation, .gitignore/glob matchers & safeEnv
+│   ├── tools.ts       # MCP tool registrations & terminal activity logger
 │   ├── tui.ts         # Interactive boot setup & serialized terminal approval gate
 │   └── types.ts       # Shared types & constants
 └── tests/
-    └── mcp.test.ts    # Unit tests (folder jail, command presets, PKCE, config)
+    └── mcp.test.ts    # Unit & MCP integration tests (jail, presets, auth, optimizations)
 ```
 
 ## Development

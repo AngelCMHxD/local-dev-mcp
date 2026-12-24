@@ -2,20 +2,73 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { isValidRedirectUri, safeEqual, sha256Base64Url } from "../src/auth.ts";
-import { parseCliArgs, parseWorkspaces } from "../src/config.ts";
+import { parseCliArgs, parseWorkspaces, resolveOptimizationConfig } from "../src/config.ts";
 import {
   isCommandInPresets,
   isReadOnlyGit,
   resolveExistingPath,
   resolveWritablePath,
 } from "../src/jail.ts";
-import type { CommandPreset, PermissionMode } from "../src/types.ts";
+import {
+  buildSafeEnv,
+  cleanCommandOutput,
+  compileIncludeFilter,
+  GitignoreMatcher,
+  truncateText,
+} from "../src/optimize.ts";
+import { createMcpServer } from "../src/tools.ts";
+import type { CommandPreset, PermissionMode, RuntimeConfig } from "../src/types.ts";
+
+async function createTestClient(cfg: RuntimeConfig) {
+  const server = createMcpServer(cfg, async () => true);
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  let nextId = 1;
+  const pending = new Map<number, { resolve: (val: any) => void; reject: (err: Error) => void }>();
+
+  clientTransport.onmessage = (msg: any) => {
+    if (msg && typeof msg.id === "number" && pending.has(msg.id)) {
+      const entry = pending.get(msg.id)!;
+      pending.delete(msg.id);
+      if (msg.error) entry.reject(new Error(msg.error.message ?? JSON.stringify(msg.error)));
+      else entry.resolve(msg.result);
+    }
+  };
+
+  await server.connect(serverTransport);
+  await clientTransport.start();
+
+  const request = (method: string, params?: Record<string, unknown>) =>
+    new Promise<any>((resolve, reject) => {
+      const id = nextId++;
+      pending.set(id, { resolve, reject });
+      clientTransport.send({ jsonrpc: "2.0", id, method, params }).catch(reject);
+    });
+
+  await request("initialize", {
+    protocolVersion: "2025-03-26",
+    capabilities: {},
+    clientInfo: { name: "test-client", version: "1.0.0" },
+  });
+  await clientTransport.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+
+  return {
+    listTools: () => request("tools/list", {}),
+    callTool: (name: string, args: Record<string, unknown> = {}) =>
+      request("tools/call", { name, arguments: args }),
+    close: async () => {
+      await clientTransport.close();
+      await server.close();
+    },
+  };
+}
 
 describe("folder jail", () => {
   let tmpRoot: string;
   let workspaceDir: string;
   let outsideDir: string;
+  let symlinksSupported = true;
 
   beforeAll(async () => {
     tmpRoot = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "mcp-jail-test-")));
@@ -25,8 +78,16 @@ describe("folder jail", () => {
     await fs.mkdir(outsideDir, { recursive: true });
     await fs.writeFile(path.join(workspaceDir, "hello.txt"), "hi");
     await fs.writeFile(path.join(outsideDir, "secret.txt"), "nope");
-    await fs.symlink(path.join(outsideDir, "secret.txt"), path.join(workspaceDir, "escape-link.txt"));
-    await fs.symlink(outsideDir, path.join(workspaceDir, "escape-dir"));
+    try {
+      await fs.symlink(path.join(outsideDir, "secret.txt"), path.join(workspaceDir, "escape-link.txt"));
+      await fs.symlink(outsideDir, path.join(workspaceDir, "escape-dir"));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EPERM") {
+        symlinksSupported = false;
+      } else {
+        throw err;
+      }
+    }
   });
 
   afterAll(async () => {
@@ -57,6 +118,7 @@ describe("folder jail", () => {
   });
 
   test("blocks symlinks escaping workspace", async () => {
+    if (!symlinksSupported) return;
     await expect(resolveExistingPath(makeCfg(), "main", "escape-link.txt")).rejects.toThrow(
       "symlink escapes workspace root"
     );
@@ -127,14 +189,275 @@ describe("auth & config helpers", () => {
     expect(isValidRedirectUri("javascript:alert(1)")).toBe(false);
   });
 
-  test("parses CLI flags and named workspaces", () => {
-    const flags = parseCliArgs(["--yes", "--mode=turbo", "--port=4000", "--unsafe"]);
+  test("parses CLI flags, --no-* toggles, and optimization config", () => {
+    const flags = parseCliArgs([
+      "--yes",
+      "--mode=turbo",
+      "--port=4000",
+      "--unsafe",
+      "--max-read-lines=100",
+      "--batch-tools",
+      "--no-gitignore",
+      "--no-activity-log",
+      "--disable-tools=delete_file,move_file",
+    ]);
     expect(flags.yes).toBe(true);
     expect(flags.mode).toBe("turbo");
     expect(flags.port).toBe("4000");
     expect(flags.unsafe).toBe(true);
+    expect(flags.gitignore).toBe(false);
+    expect(flags["activity-log"]).toBe(false);
+
+    const opt = resolveOptimizationConfig(flags, { MCP_MAX_OUTPUT_CHARS: "8000" }, {});
+    expect(opt.maxReadLines).toBe(100);
+    expect(opt.maxOutputChars).toBe(8000);
+    expect(opt.batchTools).toBe(true);
+    expect(opt.respectGitignore).toBe(false);
+    expect(opt.activityLog).toBe(false);
+    expect(opt.stripAnsi).toBe(true);
+    expect(opt.compactOutput).toBe(true);
+    expect([...opt.disabledTools]).toEqual(["delete_file", "move_file"]);
 
     const ws = parseWorkspaces(`mcp=${process.cwd()}`);
     expect(ws.has("mcp")).toBe(true);
+  });
+});
+
+describe("token & efficiency helpers", () => {
+  test("cleanCommandOutput strips ANSI escapes and collapses carriage-return progress", () => {
+    const raw = "\x1b[32mPASS\x1b[0m\r\nDownloading 10%\rDownloading 50%\rDownloading 100%\n\n\n\nDone";
+    expect(cleanCommandOutput(raw, true)).toBe("PASS\nDownloading 100%\n\nDone");
+    expect(cleanCommandOutput(raw, false)).toBe(raw);
+  });
+
+  test("truncateText middle mode keeps both head and tail", () => {
+    const lines = Array.from({ length: 100 }, (_, i) => `line-${String(i + 1).padStart(3, "0")}`);
+    const out = truncateText(lines.join("\n"), 200, "middle");
+    expect(out).toContain("line-001");
+    expect(out).toContain("line-100");
+    expect(out).toContain("...[omitted ");
+  });
+
+  test("GitignoreMatcher handles globs, directories, and negation", () => {
+    const matcher = GitignoreMatcher.fromContent("*.log\ncache/\n!important.log\n/root-only.txt\n");
+    expect(matcher.isIgnored("debug.log", false)).toBe(true);
+    expect(matcher.isIgnored("sub/debug.log", false)).toBe(true);
+    expect(matcher.isIgnored("important.log", false)).toBe(false);
+    expect(matcher.isIgnored("cache", true)).toBe(true);
+    expect(matcher.isIgnored("cache", false)).toBe(false);
+    expect(matcher.isIgnored("root-only.txt", false)).toBe(true);
+    expect(matcher.isIgnored("nested/root-only.txt", false)).toBe(false);
+  });
+
+  test("compileIncludeFilter supports comma lists and brace globs", () => {
+    const match = compileIncludeFilter("*.{ts,tsx},src/special/*.json")!;
+    expect(match("src/app.ts")).toBe(true);
+    expect(match("components/Btn.tsx")).toBe(true);
+    expect(match("src/special/data.json")).toBe(true);
+    expect(match("README.md")).toBe(false);
+  });
+
+  test("buildSafeEnv forwards Windows runtime dirs and sets NO_COLOR when stripAnsi is on", () => {
+    const env = buildSafeEnv("turbo", true, "win32", {
+      PATH: "C:\\Windows",
+      APPDATA: "C:\\Users\\Test\\AppData\\Roaming",
+      LOCALAPPDATA: "C:\\Users\\Test\\AppData\\Local",
+      SECRET_API_KEY: "should-not-leak",
+    });
+    expect(env.APPDATA).toBe("C:\\Users\\Test\\AppData\\Roaming");
+    expect(env.LOCALAPPDATA).toBe("C:\\Users\\Test\\AppData\\Local");
+    expect(env.NO_COLOR).toBe("1");
+    expect(env.SECRET_API_KEY).toBeUndefined();
+  });
+});
+
+describe("MCP tools optimizations", () => {
+  let tmpDir: string;
+
+  beforeAll(async () => {
+    tmpDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "mcp-tools-test-")));
+    await fs.mkdir(path.join(tmpDir, "src", "nested"), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, "ignored_dir"), { recursive: true });
+    await fs.writeFile(path.join(tmpDir, ".gitignore"), "ignored_dir/\n*.log\n");
+    await fs.writeFile(path.join(tmpDir, "ignored_dir", "hidden.ts"), "export const secretMatch = 1;\n");
+    await fs.writeFile(path.join(tmpDir, "debug.log"), "secretMatch in log\n");
+    await fs.writeFile(path.join(tmpDir, "bun.lock"), "secretMatch in lockfile\n");
+    await fs.writeFile(path.join(tmpDir, "binary.dat"), Buffer.from([0x00, 0x01, 0x02, 0x41]));
+    await fs.writeFile(
+      path.join(tmpDir, "src", "alpha.ts"),
+      ["line 1", "const tokenHit = 'first';", "line 3", "line 4", "const tokenHit2 = 'second';"].join("\n")
+    );
+    await fs.writeFile(
+      path.join(tmpDir, "src", "nested", "beta.md"),
+      "tokenHit inside markdown\n"
+    );
+    await fs.writeFile(
+      path.join(tmpDir, "src", "long.txt"),
+      Array.from({ length: 30 }, (_, i) => `row ${i + 1}`).join("\n")
+    );
+    await fs.writeFile(
+      path.join(tmpDir, "src", "crlf.txt"),
+      "first line\r\nsecond line\r\nthird line\r\n"
+    );
+  });
+
+  afterAll(async () => {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  const makeRuntimeCfg = (overrides: Partial<RuntimeConfig> = {}): RuntimeConfig => ({
+    port: 3456,
+    publicUrl: "https://example.com",
+    workspaces: new Map([["app", tmpDir]]),
+    defaultWorkspace: "app",
+    mode: "turbo",
+    presets: new Set<CommandPreset>(["git-read"]),
+    browserPrompts: false,
+    headless: true,
+    maxOutputChars: 24_000,
+    maxReadLines: 10,
+    respectGitignore: true,
+    stripAnsi: true,
+    compactOutput: true,
+    batchTools: false,
+    activityLog: false,
+    disabledTools: new Set(),
+    ...overrides,
+  });
+
+  test("opt-in batchTools and disabledTools control registered tool list", async () => {
+    const defaultClient = await createTestClient(makeRuntimeCfg());
+    const defaultNames = (await defaultClient.listTools()).tools.map((t: any) => t.name);
+    expect(defaultNames).not.toContain("read_files");
+    expect(defaultNames).toContain("read_file");
+    await defaultClient.close();
+
+    const customClient = await createTestClient(
+      makeRuntimeCfg({ batchTools: true, disabledTools: new Set(["delete_file"]) })
+    );
+    const customNames = (await customClient.listTools()).tools.map((t: any) => t.name);
+    expect(customNames).toContain("read_files");
+    expect(customNames).not.toContain("delete_file");
+    await customClient.close();
+  });
+
+  test("list_files supports compact recursive tree and respects .gitignore", async () => {
+    const client = await createTestClient(makeRuntimeCfg());
+    const res = await client.callTool("list_files", { depth: 3 });
+    const text = res.content[0].text as string;
+    expect(text).toContain("src/");
+    expect(text).toContain("  alpha.ts");
+    expect(text).toContain("    beta.md");
+    expect(text).not.toContain("ignored_dir");
+    expect(text).not.toContain("debug.log");
+    await client.close();
+  });
+
+  test("search_files groups hits, filters by include/filesOnly/contextLines, skips gitignore & lockfiles", async () => {
+    const client = await createTestClient(makeRuntimeCfg());
+
+    const res = await client.callTool("search_files", { pattern: "tokenHit", include: "*.ts" });
+    const text = res.content[0].text as string;
+    expect(text).toContain("src/alpha.ts:");
+    expect(text).toContain("  2: const tokenHit");
+    expect(text).not.toContain("beta.md");
+
+    const summary = await client.callTool("search_files", { pattern: "tokenHit", filesOnly: true });
+    expect(summary.content[0].text).toContain("src/alpha.ts (2)");
+    expect(summary.content[0].text).toContain("src/nested/beta.md (1)");
+
+    const withCtx = await client.callTool("search_files", {
+      pattern: "tokenHit",
+      include: "*.ts",
+      contextLines: 1,
+    });
+    expect(withCtx.content[0].text).toContain("1- line 1");
+    expect(withCtx.content[0].text).toContain("2: const tokenHit");
+
+    const skipped = await client.callTool("search_files", { pattern: "secretMatch" });
+    expect(skipped.content[0].text).toBe("No matches found.");
+    await client.close();
+  });
+
+  test("read_file enforces maxReadLines with continuation hint and honors explicit endLine", async () => {
+    const client = await createTestClient(makeRuntimeCfg({ maxReadLines: 10 }));
+
+    const capped = await client.callTool("read_file", { filePath: "src/long.txt" });
+    const cappedText = capped.content[0].text as string;
+    expect(cappedText).toContain("lines 1-10 of 30 · capped at 10 lines; pass startLine=11 to continue");
+    expect(cappedText).toContain("10: row 10");
+    expect(cappedText).not.toContain("11: row 11");
+
+    const explicit = await client.callTool("read_file", {
+      filePath: "src/long.txt",
+      startLine: 11,
+      endLine: 25,
+    });
+    expect(explicit.content[0].text).toContain("lines 11-25 of 30]");
+    expect(explicit.content[0].text).toContain("25: row 25");
+
+    const bin = await client.callTool("read_file", { filePath: "binary.dat" });
+    expect(bin.isError).toBe(true);
+    expect(bin.content[0].text).toContain("binary file");
+    await client.close();
+  });
+
+  test("read_files batches reads and isolates per-file errors", async () => {
+    const client = await createTestClient(makeRuntimeCfg({ batchTools: true, maxReadLines: 5 }));
+    const res = await client.callTool("read_files", {
+      files: [
+        { filePath: "src/alpha.ts", startLine: 1, endLine: 2 },
+        { filePath: "src/missing.ts" },
+      ],
+    });
+    const text = res.content[0].text as string;
+    expect(text).toContain("[src/alpha.ts · lines 1-2 of 5]");
+    expect(text).toContain("[src/missing.ts · ERROR:");
+    await client.close();
+  });
+
+  test("edit_file supports atomic multi-edits, CRLF preservation, and literal $& replacement", async () => {
+    const client = await createTestClient(makeRuntimeCfg());
+
+    // Atomic rollback if second edit fails
+    const failed = await client.callTool("edit_file", {
+      filePath: "src/crlf.txt",
+      edits: [
+        { oldText: "first line", newText: "SHOULD NOT PERSIST" },
+        { oldText: "nonexistent text", newText: "x" },
+      ],
+    });
+    expect(failed.isError).toBe(true);
+    expect(await fs.readFile(path.join(tmpDir, "src", "crlf.txt"), "utf8")).toBe(
+      "first line\r\nsecond line\r\nthird line\r\n"
+    );
+
+    // Multi-edit with LF oldText against CRLF file + literal $&
+    const ok = await client.callTool("edit_file", {
+      filePath: "src/crlf.txt",
+      edits: [
+        { oldText: "first line\nsecond line", newText: "one ($&)\ntwo" },
+        { oldText: "third line", newText: "three" },
+      ],
+    });
+    expect(ok.isError).toBeFalsy();
+    expect(await fs.readFile(path.join(tmpDir, "src", "crlf.txt"), "utf8")).toBe(
+      "one ($&)\r\ntwo\r\nthree\r\n"
+    );
+    await client.close();
+  });
+
+  test("run_command avoids duplicate stderr on failure and strips ANSI", async () => {
+    const client = await createTestClient(makeRuntimeCfg());
+    const res = await client.callTool("run_command", {
+      command: "bun -e \"console.error('\\x1b[31mBOOM_UNIQUE_ERR\\x1b[0m'); process.exit(2)\"",
+    });
+    expect(res.isError).toBe(true);
+    const text = res.content[0].text as string;
+    expect(text).toContain("Command failed (exit 2):");
+    expect(text).not.toContain("\x1b[31m");
+    const occurrences = text.split("BOOM_UNIQUE_ERR").length - 1;
+    expect(occurrences).toBe(1);
+    await client.close();
   });
 });
