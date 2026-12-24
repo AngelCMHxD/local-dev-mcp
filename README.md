@@ -106,7 +106,7 @@ All permission checks are enforced locally by the server (Gemini Web browser pro
 | `--unsafe` | Required alongside `--mode=full` in headless mode. |
 | `--revoke-all` | Clear all saved OAuth sessions on boot. |
 | `--browser-prompts` | Advertise write/command tools with `destructiveHint: true` to trigger client-side popups. |
-| `--max-read-lines=<n>` | Default line cap for `read_file` when `endLine` is omitted (`0` disables cap; default: `250`). |
+| `--max-read-lines=<n>` | Default line cap for `read_file` when `endLine` is omitted (`0` disables cap; default: `400`). |
 | `--max-output-chars=<n>` | Max response characters before truncation (min `500`; default: `24000`). |
 | `--no-gitignore` / `--gitignore` | Toggle `.gitignore` filtering in `list_files` and `search_files` (default: on). |
 | `--no-compact` / `--compact` | Toggle compact tree, grouped search output, and deterministic log compression (repeated-line collapsing & mid-log diagnostic extraction) (default: on). |
@@ -127,7 +127,7 @@ Bun automatically loads `.env` files in the project root:
 - `MCP_UNSAFE=1` — Allow `full` mode in headless boot.
 - `MCP_FORCE_PAIR=1` — Mint a new one-time pairing code in headless mode even if sessions exist.
 - `MCP_BROWSER_PROMPTS=1` — Same as `--browser-prompts`.
-- `MCP_MAX_READ_LINES` — Same as `--max-read-lines` (`0` = unlimited, default: `250`).
+- `MCP_MAX_READ_LINES` — Same as `--max-read-lines` (`0` = unlimited, default: `400`).
 - `MCP_MAX_OUTPUT_CHARS` — Same as `--max-output-chars` (default: `24000`).
 - `MCP_RESPECT_GITIGNORE=0` — Disable `.gitignore` filtering.
 - `MCP_COMPACT_OUTPUT=0` — Revert to legacy flat output for `list_files`/`search_files` and plain truncation for `run_command`.
