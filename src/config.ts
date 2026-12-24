@@ -91,12 +91,6 @@ export function resolveOptimizationConfig(
     saved.compactOutput ??
     true;
 
-  const batchTools =
-    parseBoolValue(flags["batch-tools"]) ??
-    parseBoolValue(env.MCP_BATCH_TOOLS) ??
-    saved.batchTools ??
-    false;
-
   const activityLog =
     parseBoolValue(flags["activity-log"]) ??
     parseBoolValue(env.MCP_ACTIVITY_LOG) ??
@@ -115,7 +109,6 @@ export function resolveOptimizationConfig(
     respectGitignore,
     stripAnsi,
     compactOutput,
-    batchTools,
     activityLog,
     disabledTools: new Set(disabledList),
   };

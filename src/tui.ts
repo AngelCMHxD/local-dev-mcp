@@ -221,7 +221,6 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
     respectGitignore: opt.respectGitignore,
     stripAnsi: opt.stripAnsi,
     compactOutput: opt.compactOutput,
-    batchTools: opt.batchTools,
     activityLog: opt.activityLog,
     ...(opt.disabledTools.size > 0 ? { disabledTools: [...opt.disabledTools] } : {}),
   });

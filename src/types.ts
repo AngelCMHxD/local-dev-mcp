@@ -35,7 +35,6 @@ export interface OptimizationConfig {
   respectGitignore: boolean;
   stripAnsi: boolean;
   compactOutput: boolean;
-  batchTools: boolean;
   activityLog: boolean;
   disabledTools: Set<string>;
 }
@@ -51,7 +50,6 @@ export interface SavedConfig {
   respectGitignore?: boolean;
   stripAnsi?: boolean;
   compactOutput?: boolean;
-  batchTools?: boolean;
   activityLog?: boolean;
   disabledTools?: string[];
 }

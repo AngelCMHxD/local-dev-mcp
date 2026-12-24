@@ -54,7 +54,6 @@ async function main() {
       `gitignore=${cfg.respectGitignore ? "on" : "off"}`,
       `compact=${cfg.compactOutput ? "on" : "off"}`,
       `ansiStrip=${cfg.stripAnsi ? "on" : "off"}`,
-      `batchTools=${cfg.batchTools ? "on" : "off"}`,
       `activityLog=${cfg.activityLog ? "on" : "off"}`,
     ];
     if (cfg.disabledTools.size > 0) {

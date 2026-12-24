@@ -196,7 +196,6 @@ describe("auth & config helpers", () => {
       "--port=4000",
       "--unsafe",
       "--max-read-lines=100",
-      "--batch-tools",
       "--no-gitignore",
       "--no-activity-log",
       "--disable-tools=delete_file,move_file",
@@ -211,7 +210,6 @@ describe("auth & config helpers", () => {
     const opt = resolveOptimizationConfig(flags, { MCP_MAX_OUTPUT_CHARS: "8000" }, {});
     expect(opt.maxReadLines).toBe(100);
     expect(opt.maxOutputChars).toBe(8000);
-    expect(opt.batchTools).toBe(true);
     expect(opt.respectGitignore).toBe(false);
     expect(opt.activityLog).toBe(false);
     expect(opt.stripAnsi).toBe(true);
@@ -319,25 +317,26 @@ describe("MCP tools optimizations", () => {
     respectGitignore: true,
     stripAnsi: true,
     compactOutput: true,
-    batchTools: false,
     activityLog: false,
     disabledTools: new Set(),
     ...overrides,
   });
 
-  test("opt-in batchTools and disabledTools control registered tool list", async () => {
+  test("disabledTools controls registered tool list while keeping 9 core tools by default", async () => {
     const defaultClient = await createTestClient(makeRuntimeCfg());
     const defaultNames = (await defaultClient.listTools()).tools.map((t: any) => t.name);
-    expect(defaultNames).not.toContain("read_files");
+    expect(defaultNames.length).toBe(9);
     expect(defaultNames).toContain("read_file");
+    expect(defaultNames).toContain("delete_file");
     await defaultClient.close();
 
     const customClient = await createTestClient(
-      makeRuntimeCfg({ batchTools: true, disabledTools: new Set(["delete_file"]) })
+      makeRuntimeCfg({ disabledTools: new Set(["delete_file", "move_file"]) })
     );
     const customNames = (await customClient.listTools()).tools.map((t: any) => t.name);
-    expect(customNames).toContain("read_files");
+    expect(customNames.length).toBe(7);
     expect(customNames).not.toContain("delete_file");
+    expect(customNames).not.toContain("move_file");
     await customClient.close();
   });
 
@@ -402,9 +401,9 @@ describe("MCP tools optimizations", () => {
     await client.close();
   });
 
-  test("read_files batches reads and isolates per-file errors", async () => {
-    const client = await createTestClient(makeRuntimeCfg({ batchTools: true, maxReadLines: 5 }));
-    const res = await client.callTool("read_files", {
+  test("read_file batches reads via files[] and isolates per-file errors", async () => {
+    const client = await createTestClient(makeRuntimeCfg({ maxReadLines: 5 }));
+    const res = await client.callTool("read_file", {
       files: [
         { filePath: "src/alpha.ts", startLine: 1, endLine: 2 },
         { filePath: "src/missing.ts" },
@@ -413,6 +412,10 @@ describe("MCP tools optimizations", () => {
     const text = res.content[0].text as string;
     expect(text).toContain("[src/alpha.ts · lines 1-2 of 5]");
     expect(text).toContain("[src/missing.ts · ERROR:");
+
+    const missingArgs = await client.callTool("read_file", {});
+    expect(missingArgs.isError).toBe(true);
+    expect(missingArgs.content[0].text).toContain("Provide either filePath or a non-empty files array.");
     await client.close();
   });
 

@@ -195,7 +195,7 @@ export function createMcpServer(cfg: RuntimeConfig, requestApproval: ApprovalFn)
   const server = new McpServer(
     { name: "local-dev-mcp", version: "2.3.0" },
     {
-      instructions: `Workspaces (${wsSummary}), mode: ${cfg.mode}. Read ranges with startLine/endLine, batch edits with edit_file.edits, filter searches with include/filesOnly.`,
+      instructions: `Workspaces (${wsSummary}), mode: ${cfg.mode}. Read ranges with startLine/endLine or batch via read_file.files, batch edits via edit_file.edits, filter searches with include/filesOnly.`,
     }
   );
 
@@ -477,41 +477,20 @@ export function createMcpServer(cfg: RuntimeConfig, requestApproval: ApprovalFn)
     );
   }
 
-  // 4. read_file (with configurable default line cap & slicing)
+  // 4. read_file (single or batch read with configurable default line cap & slicing)
   if (isToolEnabled("read_file")) {
     server.registerTool(
       "read_file",
       {
-        title: "Read file",
+        title: "Read file(s)",
         description:
-          "Read UTF-8 file with line numbers. Pass startLine/endLine to slice." +
+          "Read UTF-8 file(s) with line numbers. Pass filePath (with optional startLine/endLine), or files[] to batch-read up to 15 files/ranges." +
           (cfg.maxReadLines > 0 ? ` Default cap: ${cfg.maxReadLines} lines unless endLine is set.` : ""),
         inputSchema: z.object({
           workspace: workspaceField,
-          filePath: z.string().describe("File path"),
+          filePath: z.string().optional().describe("File path (single read)"),
           startLine: z.number().int().min(1).optional().describe("1-based start"),
           endLine: z.number().int().min(1).optional().describe("1-based inclusive end"),
-        }),
-        annotations: readAnnotations,
-      },
-      async ({ workspace, filePath, startLine, endLine }) => {
-        const t0 = Date.now();
-        const { text, rangeLabel } = await readSingleFileSlice(cfg, workspace, filePath, startLine, endLine);
-        logActivity(cfg, "read_file", `${filePath} (${rangeLabel})`, t0);
-        return { content: [{ type: "text", text: truncateText(text, cfg.maxOutputChars) }] };
-      }
-    );
-  }
-
-  // 4b. read_files (opt-in batch reader via --batch-tools / MCP_BATCH_TOOLS=1)
-  if (cfg.batchTools && isToolEnabled("read_files")) {
-    server.registerTool(
-      "read_files",
-      {
-        title: "Read multiple files",
-        description: "Read up to 15 files or line ranges in a single call to save round-trips.",
-        inputSchema: z.object({
-          workspace: workspaceField,
           files: z
             .array(
               z.object({
@@ -523,30 +502,41 @@ export function createMcpServer(cfg: RuntimeConfig, requestApproval: ApprovalFn)
             )
             .min(1)
             .max(15)
-            .describe("Files to read"),
+            .optional()
+            .describe("Batch read up to 15 files/ranges in one call"),
         }),
         annotations: readAnnotations,
       },
-      async ({ workspace, files }) => {
+      async ({ workspace, filePath, startLine, endLine, files }) => {
         const t0 = Date.now();
-        const results = await Promise.all(
-          files.map(async (item) => {
-            try {
-              const { text } = await readSingleFileSlice(
-                cfg,
-                item.workspace ?? workspace,
-                item.filePath,
-                item.startLine,
-                item.endLine
-              );
-              return text;
-            } catch (err) {
-              return `[${item.filePath} · ERROR: ${(err as Error).message}]`;
-            }
-          })
-        );
-        logActivity(cfg, "read_files", `${files.length} file(s)`, t0);
-        return { content: [{ type: "text", text: truncateText(results.join("\n\n"), cfg.maxOutputChars) }] };
+        if (files && files.length > 0) {
+          const results = await Promise.all(
+            files.map(async (item) => {
+              try {
+                const { text } = await readSingleFileSlice(
+                  cfg,
+                  item.workspace ?? workspace,
+                  item.filePath,
+                  item.startLine,
+                  item.endLine
+                );
+                return text;
+              } catch (err) {
+                return `[${item.filePath} · ERROR: ${(err as Error).message}]`;
+              }
+            })
+          );
+          logActivity(cfg, "read_file", `${files.length} file(s)`, t0);
+          return { content: [{ type: "text", text: truncateText(results.join("\n\n"), cfg.maxOutputChars) }] };
+        }
+
+        if (!filePath) {
+          throw new Error("Provide either filePath or a non-empty files array.");
+        }
+
+        const { text, rangeLabel } = await readSingleFileSlice(cfg, workspace, filePath, startLine, endLine);
+        logActivity(cfg, "read_file", `${filePath} (${rangeLabel})`, t0);
+        return { content: [{ type: "text", text: truncateText(text, cfg.maxOutputChars) }] };
       }
     );
   }
