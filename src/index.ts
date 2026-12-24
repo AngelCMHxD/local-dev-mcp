@@ -73,6 +73,7 @@ async function main() {
 
     if (cfg.headless) {
       console.log(lines.join("\n"));
+      setInterval(() => {}, 60_000);
     } else {
       p.note(lines.join("\n"), "Server Running");
       p.outro("Ready for connections (Ctrl+C to stop).");
