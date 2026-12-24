@@ -315,8 +315,10 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
   let presets = new Set<CommandPreset>(saved.presets ?? ["git-read", "pkg-run", "linters"]);
   if (mode === "auto") {
     const chosen = abortIfCancelled(
-      await p.multiselect<CommandPreset>({
+      await p.autocompleteMultiselect<CommandPreset>({
         message: "Select allowlisted command presets:",
+        placeholder: "Type to search presets (e.g. python, rust, docker)...",
+        maxItems: 10,
         initialValues: [...presets],
         required: false,
         options: [
