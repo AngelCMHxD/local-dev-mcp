@@ -12,6 +12,7 @@ import {
   safeEqual,
   sha256Base64Url,
 } from "../src/auth.ts";
+import { renderAuthErrorPage, renderAuthorizePage } from "../src/auth-page.ts";
 import {
   extractWorkspaceOverrides,
   loadYamlConfig,
@@ -1102,5 +1103,24 @@ describe("OAuth HTTP integration", () => {
       server.close();
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  test("renderAuthorizePage and renderAuthErrorPage escape dynamic HTML values", () => {
+    const html = renderAuthorizePage({
+      clientId: 'client"<xss>',
+      redirectUri: "https://example.com/cb?a=1&b=2",
+      state: "<script>alert(1)</script>",
+      codeChallenge: "abc",
+      hostname: "example.com",
+    });
+    expect(html).toContain("Approve MCP Connection");
+    expect(html).toContain("example.com");
+    expect(html).not.toContain("<script>alert(1)</script>");
+    expect(html).toContain("&#60;script&#62;alert(1)&#60;/script&#62;");
+
+    const errHtml = renderAuthErrorPage("Locked <now>", "Bad & wrong", 403);
+    expect(errHtml).toContain("HTTP 403");
+    expect(errHtml).not.toContain("<now>");
+    expect(errHtml).toContain("Bad &#38; wrong");
   });
 });

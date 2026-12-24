@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fsSync from "node:fs";
 import type { Express, NextFunction, Request, Response } from "express";
+import { renderAuthErrorPage, renderAuthorizePage } from "./auth-page.ts";
 import {
   TOKEN_STORE_PATH,
   type AuthCodeEntry,
@@ -141,7 +142,17 @@ export function createAuthorizeRateLimiter(maxAttempts = 10, windowMs = 60_000) 
 
     if (entry.count >= maxAttempts) {
       const retryAfterSec = Math.max(1, Math.ceil((entry.resetMs - now) / 1000));
-      res.set("Retry-After", String(retryAfterSec)).status(429).send("Too many authorization attempts. Try again shortly.");
+      res
+        .set("Retry-After", String(retryAfterSec))
+        .status(429)
+        .type("html")
+        .send(
+          renderAuthErrorPage(
+            "Too many attempts",
+            `Please wait ${retryAfterSec} second(s) before trying again.`,
+            429
+          )
+        );
       return;
     }
 
@@ -201,34 +212,42 @@ export function registerOAuthRoutes(app: Express, publicUrl: string, store: Auth
     const code_challenge_method = asString(req.query.code_challenge_method);
 
     if (!client_id || !isValidRedirectUri(redirect_uri) || !code_challenge || code_challenge_method !== "S256") {
-      res.status(400).send("Missing or invalid OAuth 2.1 / PKCE (S256) parameters.");
+      res
+        .status(400)
+        .type("html")
+        .send(renderAuthErrorPage("Invalid request", "Missing or invalid OAuth 2.1 / PKCE (S256) parameters.", 400));
       return;
     }
     if (!store.isRegisteredClientRedirect(client_id, redirect_uri)) {
-      res.status(400).send("Unknown client_id or unregistered redirect_uri.");
+      res
+        .status(400)
+        .type("html")
+        .send(renderAuthErrorPage("Unrecognized client", "Unknown client_id or unregistered redirect_uri.", 400));
       return;
     }
     if (!store.bootPairingCode) {
-      res.status(403).send("No active pairing code. Restart the server to mint a new one.");
+      res
+        .status(403)
+        .type("html")
+        .send(
+          renderAuthErrorPage(
+            "No active pairing code",
+            "Restart the server or press 'p' in the running terminal to mint a new one.",
+            403
+          )
+        );
       return;
     }
 
-    const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
-    res.type("html").send(`<!doctype html>
-<html><body style="font-family:system-ui;max-width:420px;margin:4rem auto;padding:1rem">
-  <h2>Approve Local MCP Connection</h2>
-  <p>Redirecting to: <code>${esc(new URL(redirect_uri).hostname)}</code></p>
-  <form method="POST" action="/authorize">
-    <input type="hidden" name="client_id" value="${esc(client_id)}" />
-    <input type="hidden" name="redirect_uri" value="${esc(redirect_uri)}" />
-    <input type="hidden" name="state" value="${esc(state)}" />
-    <input type="hidden" name="code_challenge" value="${esc(code_challenge)}" />
-    <label>Boot Pairing Code (from your terminal):<br/>
-      <input name="pairing_code" type="password" autocomplete="off" required style="width:100%;padding:8px;margin:8px 0" />
-    </label>
-    <button type="submit" style="padding:8px 16px">Approve</button>
-  </form>
-</body></html>`);
+    res.type("html").send(
+      renderAuthorizePage({
+        clientId: client_id,
+        redirectUri: redirect_uri,
+        state,
+        codeChallenge: code_challenge,
+        hostname: new URL(redirect_uri).hostname,
+      })
+    );
   });
 
   const authorizeLimiter = createAuthorizeRateLimiter();
@@ -241,21 +260,39 @@ export function registerOAuthRoutes(app: Express, publicUrl: string, store: Auth
     const pairing_code = asString(req.body?.pairing_code) ?? "";
 
     if (!client_id || !isValidRedirectUri(redirect_uri) || !code_challenge) {
-      res.status(400).send("Invalid OAuth parameters.");
+      res
+        .status(400)
+        .type("html")
+        .send(renderAuthErrorPage("Invalid request", "Invalid OAuth parameters.", 400));
       return;
     }
     if (!store.isRegisteredClientRedirect(client_id, redirect_uri)) {
-      res.status(400).send("Unknown client_id or unregistered redirect_uri.");
+      res
+        .status(400)
+        .type("html")
+        .send(renderAuthErrorPage("Unrecognized client", "Unknown client_id or unregistered redirect_uri.", 400));
       return;
     }
     const result = store.consumePairingCode(pairing_code);
     if (!result.ok) {
       if (result.locked) {
         console.warn("Pairing code locked after too many failed attempts.");
-        res.status(403).send("Pairing code locked after too many failed attempts. Restart the server to mint a new one.");
+        res
+          .status(403)
+          .type("html")
+          .send(
+            renderAuthErrorPage(
+              "Pairing code locked",
+              "Too many failed attempts. Restart the server or press 'p' to mint a new code.",
+              403
+            )
+          );
         return;
       }
-      res.status(403).send("Invalid or already-used pairing code.");
+      res
+        .status(403)
+        .type("html")
+        .send(renderAuthErrorPage("Invalid pairing code", "The pairing code is invalid or has already been used.", 403));
       return;
     }
 

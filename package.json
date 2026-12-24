@@ -5,6 +5,7 @@
   "private": true,
   "scripts": {
     "start": "bun src/index.ts",
+    "preview:auth": "bun src/auth-page.ts",
     "test": "bun test",
     "typecheck": "bunx tsc --noEmit"
   },
