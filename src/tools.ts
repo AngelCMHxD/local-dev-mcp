@@ -784,7 +784,7 @@ export function createMcpServer(
             if (!ok) throw new Error(`Command denied by user: ${displayCmd}`);
           }
         } else if (cfg.mode === "auto") {
-          if (!isCommandInPresets(cfg.presets, command, args)) {
+          if (!isCommandInPresets(cfg.presets, command, args, cfg.customPresets)) {
             const ok = await requestApproval(`cmd:${command}`, `Unlisted command: ${displayCmd}`);
             if (!ok) throw new Error(`Command "${displayCmd}" not in allowlist and was denied.`);
           }
@@ -888,7 +888,7 @@ export function createMcpServer(
           const ok = await requestApproval(`cmd:${command}`, `start_process: ${displayCmd}`);
           if (!ok) throw new Error(`Process start denied by user: ${displayCmd}`);
         } else if (cfg.mode === "auto") {
-          if (!isCommandInPresets(cfg.presets, command, args)) {
+          if (!isCommandInPresets(cfg.presets, command, args, cfg.customPresets)) {
             const ok = await requestApproval(`cmd:${command}`, `Unlisted background command: ${displayCmd}`);
             if (!ok) throw new Error(`Command "${displayCmd}" not in allowlist and was denied.`);
           }

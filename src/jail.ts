@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { truncateText } from "./optimize.ts";
-import { MAX_OUTPUT_CHARS, type CommandPreset, type RuntimeConfig } from "./types.ts";
+import { MAX_OUTPUT_CHARS, type CommandPreset, type CustomPresetsMap, type RuntimeConfig } from "./types.ts";
 
 export function getWorkspaceRoot(cfg: Pick<RuntimeConfig, "workspaces" | "defaultWorkspace">, workspaceName?: string): string {
   const name = workspaceName || cfg.defaultWorkspace;
@@ -145,7 +145,21 @@ export function isReadOnlyGit(cmd: string, args: string[]): boolean {
   return true;
 }
 
-export function isCommandInPresets(presets: Set<CommandPreset>, cmd: string, args: string[]): boolean {
+export function matchesCustomPresetRule(rule: string, cmd: string, args: string[]): boolean {
+  const parts = rule.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return false;
+  if (cmd !== parts[0]) return false;
+  const prefixArgs = parts.slice(1);
+  if (args.length < prefixArgs.length) return false;
+  return prefixArgs.every((expected, i) => args[i] === expected);
+}
+
+export function isCommandInPresets(
+  presets: Set<CommandPreset>,
+  cmd: string,
+  args: string[],
+  customPresets?: CustomPresetsMap
+): boolean {
   const sub = args[0] ?? "";
   if (args.some((a) => a.includes("\0") || a.includes(".."))) return false;
   if (cmd === "git" && hasDangerousGitFlag(args)) return false;
@@ -175,6 +189,14 @@ export function isCommandInPresets(presets: Set<CommandPreset>, cmd: string, arg
     ["tsc", "vitest", "jest", "eslint", "prettier"].includes(sub)
   ) {
     return true;
+  }
+  if (customPresets) {
+    for (const name of presets) {
+      const rules = customPresets[name];
+      if (Array.isArray(rules) && rules.some((rule) => matchesCustomPresetRule(rule, cmd, args))) {
+        return true;
+      }
+    }
   }
   return false;
 }

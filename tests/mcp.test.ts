@@ -17,6 +17,7 @@ import {
 import {
   isCommandInPresets,
   isReadOnlyGit,
+  matchesCustomPresetRule,
   resolveExistingPath,
   resolveWritablePath,
 } from "../src/jail.ts";
@@ -226,6 +227,24 @@ describe("command presets", () => {
 
   test("blocks .. traversal in command arguments", () => {
     expect(isCommandInPresets(presets, "git", ["diff", "../other"])).toBe(false);
+  });
+
+  test("supports customPresets with prefix matching while keeping safety guards", () => {
+    const customPresets = {
+      python: ["pytest", "ruff check"],
+      gitExtra: ["git fetch"],
+    };
+    const enabled = new Set<CommandPreset>(["python", "gitExtra"]);
+
+    expect(matchesCustomPresetRule("ruff check", "ruff", ["check", "src/"])).toBe(true);
+    expect(matchesCustomPresetRule("ruff check", "ruff", ["format"])).toBe(false);
+
+    expect(isCommandInPresets(enabled, "pytest", ["-q"], customPresets)).toBe(true);
+    expect(isCommandInPresets(enabled, "ruff", ["check", "."], customPresets)).toBe(true);
+    expect(isCommandInPresets(enabled, "ruff", ["clean"], customPresets)).toBe(false);
+    expect(isCommandInPresets(enabled, "pytest", ["../outside"], customPresets)).toBe(false);
+    expect(isCommandInPresets(enabled, "git", ["fetch", "-c", "core.pager=sh"], customPresets)).toBe(false);
+    expect(isCommandInPresets(new Set<CommandPreset>(), "pytest", [], customPresets)).toBe(false);
   });
 });
 
@@ -843,11 +862,13 @@ describe("yaml config helpers", () => {
       mode: "turbo",
       workspaces: { main: "." },
       presets: ["git-read", "pkg-run"],
+      customPresets: { python: ["pytest", "ruff check"] },
       options: { verbose: true, maxReadLines: 250, disabledTools: ["delete_file"] },
     });
     expect(saved.verboseLog).toBe(true);
     expect(saved.maxReadLines).toBe(250);
     expect(saved.workspaces).toBe("main=.");
+    expect(saved.customPresets).toEqual({ python: ["pytest", "ruff check"] });
     expect(saved.disabledTools).toEqual(["delete_file"]);
 
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "mcp-yaml-test-"));
@@ -862,6 +883,7 @@ describe("yaml config helpers", () => {
       expect(loaded?.mode).toBe("turbo");
       expect(loaded?.verboseLog).toBe(true);
       expect(loaded?.maxReadLines).toBe(250);
+      expect(loaded?.customPresets).toEqual({ python: ["pytest", "ruff check"] });
       expect(loaded?.disabledTools).toEqual(["delete_file"]);
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });

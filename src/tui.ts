@@ -96,6 +96,7 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
       defaultWorkspace: workspaces.keys().next().value as string,
       mode,
       presets,
+      customPresets: saved.customPresets ?? {},
       browserPrompts,
       headless: true,
       ...(tunnel ? { tunnel: { provider: tunnel.provider, stop: tunnel.stop } } : {}),
@@ -181,6 +182,7 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
           defaultWorkspace: ws.keys().next().value as string,
           mode: activeMode,
           presets: activePresets,
+          customPresets: saved.customPresets ?? {},
           browserPrompts,
           headless: false,
           ...(tunnel ? { tunnel: { provider: tunnel.provider, stop: tunnel.stop } } : {}),
@@ -322,6 +324,11 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
           { value: "pkg-run", label: "Bun / NPM scripts", hint: "test, lint, build, typecheck" },
           { value: "pkg-install", label: "Bun / NPM install", hint: "install, add, remove" },
           { value: "linters", label: "Linters & runners", hint: "tsc, vitest, jest, eslint, prettier" },
+          ...Object.entries(saved.customPresets ?? {}).map(([name, rules]) => ({
+            value: name as CommandPreset,
+            label: `${name} (custom)`,
+            hint: rules.join(", "),
+          })),
         ],
       })
     );
@@ -402,6 +409,7 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
     defaultWorkspace: workspaces.keys().next().value as string,
     mode,
     presets,
+    customPresets: saved.customPresets ?? {},
     browserPrompts,
     headless: false,
     ...(tunnel ? { tunnel: { provider: tunnel.provider, stop: tunnel.stop } } : {}),

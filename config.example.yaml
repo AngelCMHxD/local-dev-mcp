@@ -25,6 +25,18 @@ presets:
   - linters
   # - git-write
   # - pkg-install
+  # - python
+
+# Optional custom command presets referenced from `presets:` above.
+# Each entry is matched as an executable + exact prefix arguments (shell: false).
+# customPresets:
+#   python:
+#     - pytest
+#     - "ruff check"
+#     - "python -m unittest"
+#   rust:
+#     - "cargo test"
+#     - "cargo check"
 
 options:
   verbose: false

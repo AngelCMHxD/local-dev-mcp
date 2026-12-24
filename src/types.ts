@@ -1,7 +1,9 @@
 import path from "node:path";
 
 export type PermissionMode = "review" | "auto" | "turbo" | "full";
-export type CommandPreset = "git-read" | "git-write" | "pkg-run" | "pkg-install" | "linters";
+export type BuiltInPreset = "git-read" | "git-write" | "pkg-run" | "pkg-install" | "linters";
+export type CommandPreset = BuiltInPreset | (string & {});
+export type CustomPresetsMap = Record<string, string[]>;
 export type TunnelProvider = "tailscale" | "cloudflared";
 
 export interface RegisteredClient {
@@ -59,6 +61,7 @@ export interface YamlConfig {
   mode?: PermissionMode;
   workspaces?: Record<string, string> | string[];
   presets?: CommandPreset[];
+  customPresets?: CustomPresetsMap;
   options?: YamlOptionsConfig;
 }
 
@@ -67,6 +70,7 @@ export interface SavedConfig {
   workspaces?: string;
   mode?: PermissionMode;
   presets?: CommandPreset[];
+  customPresets?: CustomPresetsMap;
   port?: number;
   maxOutputChars?: number;
   maxReadLines?: number;
@@ -86,6 +90,7 @@ export interface RuntimeConfig extends OptimizationConfig {
   defaultWorkspace: string;
   mode: PermissionMode;
   presets: Set<CommandPreset>;
+  customPresets?: CustomPresetsMap;
   browserPrompts: boolean;
   headless: boolean;
   tunnel?: { provider: TunnelProvider; stop: () => void };

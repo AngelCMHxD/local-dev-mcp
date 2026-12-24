@@ -191,6 +191,7 @@ export function yamlToSavedConfig(yaml: YamlConfig): SavedConfig {
     ...(yaml.mode !== undefined ? { mode: yaml.mode } : {}),
     ...(yaml.workspaces !== undefined ? { workspaces: normalizeYamlWorkspaces(yaml.workspaces) } : {}),
     ...(yaml.presets !== undefined ? { presets: yaml.presets } : {}),
+    ...(yaml.customPresets !== undefined ? { customPresets: yaml.customPresets } : {}),
     ...(opt.maxOutputChars !== undefined ? { maxOutputChars: opt.maxOutputChars } : {}),
     ...(opt.maxReadLines !== undefined ? { maxReadLines: opt.maxReadLines } : {}),
     ...(opt.respectGitignore !== undefined ? { respectGitignore: opt.respectGitignore } : {}),
@@ -226,6 +227,7 @@ export function savedToYamlConfig(saved: SavedConfig, workspacesMap?: Map<string
     ...(saved.mode ? { mode: saved.mode as PermissionMode } : {}),
     ...(workspaces ? { workspaces } : {}),
     ...(saved.presets ? { presets: saved.presets as CommandPreset[] } : {}),
+    ...(saved.customPresets ? { customPresets: saved.customPresets } : {}),
     options: {
       ...(saved.maxOutputChars !== undefined ? { maxOutputChars: saved.maxOutputChars } : {}),
       ...(saved.maxReadLines !== undefined ? { maxReadLines: saved.maxReadLines } : {}),

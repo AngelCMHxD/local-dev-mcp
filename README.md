@@ -145,7 +145,7 @@ Bun automatically loads `.env` files in the project root:
 - `WORKSPACE_ROOTS` (or `WORKSPACE_ROOT`) — Comma-separated workspace roots (e.g., `web=/path/to/web,api=/path/to/api`).
 - `PORT` — Local port (default: `3456`).
 - `MCP_MODE` — `review`, `auto`, `turbo`, or `full`.
-- `MCP_PRESETS` — Comma-separated presets for `auto` mode (`git-read`, `git-write`, `pkg-run`, `pkg-install`, `linters`).
+- `MCP_PRESETS` — Comma-separated presets for `auto` mode (`git-read`, `git-write`, `pkg-run`, `pkg-install`, `linters`, plus any custom preset names defined under `customPresets:` in `config.yaml`).
 - `MCP_HEADLESS=1` — Enable headless boot.
 - `MCP_UNSAFE=1` — Allow `full` mode in headless boot.
 - `MCP_FORCE_PAIR=1` — Mint a new one-time pairing code in headless mode even if sessions exist.
