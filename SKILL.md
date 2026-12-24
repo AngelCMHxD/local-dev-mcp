@@ -8,7 +8,7 @@ description: Use when working on local repositories connected via the Local Dev 
 Follow this workflow whenever modifying or inspecting local codebases through the Local Dev MCP tools.
 
 ## 1. Orient First (Low-Token Discovery)
-1. Check workspace names and mode from the tool descriptions or call `list_workspaces` only when unsure which workspace to target.
+1. Check workspace names and mode from the tool descriptions or call `list_workspaces` when unsure which workspace to target—individual workspaces may have their own `mode` or `presets` overrides.
 2. Use `list_files` with `depth` (e.g. `depth: 2` or `3`) to map project structure in a single call instead of walking folders one-by-one.
 3. Use `search_files` with `include` (e.g. `"*.ts,*.tsx"`), `filesOnly: true` for broad sweeps, or `contextLines: 2` to inspect hits without extra `read_file` calls.
 4. Pass `startLine` and `endLine` to `read_file` whenever inspecting large files (`endLine: 0` reads through EOF past the default cap)—if a read is capped, follow the returned `startLine` continuation hint instead of re-reading from line 1.

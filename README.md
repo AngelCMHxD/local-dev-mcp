@@ -109,7 +109,7 @@ Press while the server is running:
 
 ## Configuration
 
-Copy [`config.example.yaml`](config.example.yaml) to `config.yaml` for a clean, comment-friendly configuration (gitignored). When `config.yaml` exists, `bun start` shows a summary and lets you press Enter to start or edit it via prompts.
+Copy [`config.example.yaml`](config.example.yaml) to `config.yaml` for a clean, comment-friendly configuration (gitignored). When `config.yaml` exists, `bun start` shows a summary and lets you press Enter to start or edit it via prompts. Individual workspaces can also override `mode` and `presets` using the object form (`{ path, mode?, presets? }`).
 
 **Precedence:** `CLI flags > env vars > config.yaml > defaults` (with `.mcp-config.json` kept as a fallback if no `config.yaml` exists).
 
@@ -172,6 +172,7 @@ Bun automatically loads `.env` files in the project root:
 ├── src/
 │   ├── index.ts       # Express server & Streamable HTTP /mcp endpoint
 │   ├── auth.ts        # AuthStore (.mcp-tokens.json), OAuth 2.1 routes & Bearer middleware
+│   ├── auth-page.ts   # OAuth approval/error HTML templates & standalone preview server
 │   ├── config.ts      # CLI flag parsing, YAML/JSON config loader & workspace parser
 │   ├── diff.ts        # Zero-dependency compact diff formatter for verbose logs & approvals
 │   ├── jail.ts        # Multi-workspace path/symlink jail & command preset validator
@@ -181,7 +182,7 @@ Bun automatically loads `.env` files in the project root:
 │   ├── ripgrep.ts     # Optional ripgrep fast-path for search_files (falls back to JS walker)
 │   ├── tools.ts       # MCP tool registrations & terminal activity logger
 │   ├── tui.ts         # Interactive boot setup, live hotkeys & serialized approval gate
-│   └── tunnel.ts      # Integrated Tailscale Funnel & cloudflared tunnel launcher
+│   ├── tunnel.ts      # Integrated Tailscale Funnel & cloudflared tunnel launcher
 │   └── types.ts       # Shared types & constants
 └── tests/
     └── mcp.test.ts    # Unit & MCP integration tests (jail, presets, auth, optimizations)
@@ -195,4 +196,10 @@ bun run typecheck
 
 # Run unit tests
 bun test
+
+# Preview OAuth approval & error pages (no pairing code needed)
+bun run preview:auth
+
+# Tunnel reachability check (unauthenticated)
+# GET http://127.0.0.1:3456/health -> { "ok": true }
 ```
