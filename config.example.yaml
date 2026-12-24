@@ -13,10 +13,19 @@ port: 3456
 # Permission mode: review | auto | turbo | full (⚠ full disables workspace jail)
 mode: auto
 
-# Named workspaces exposed by this server
+# Named workspaces exposed by this server (use object form for per-workspace overrides)
 workspaces:
   mcp: .
   # web: ../my-app
+  # docs:
+  #   path: ../docs
+  #   mode: review
+  # api:
+  #   path: ../api
+  #   mode: auto
+  #   presets:
+  #     - git-read
+  #     - python
 
 # Command presets used in `auto` mode
 presets:

@@ -13,6 +13,7 @@ import {
   sha256Base64Url,
 } from "../src/auth.ts";
 import {
+  extractWorkspaceOverrides,
   loadYamlConfig,
   normalizeYamlWorkspaces,
   parseCliArgs,
@@ -23,6 +24,7 @@ import {
   yamlToSavedConfig,
 } from "../src/config.ts";
 import {
+  getEffectiveWorkspacePolicy,
   isCommandInPresets,
   isReadOnlyGit,
   matchesCustomPresetRule,
@@ -882,6 +884,46 @@ describe("yaml config helpers", () => {
   test("normalizes workspace objects/arrays and round-trips config.yaml", async () => {
     expect(normalizeYamlWorkspaces({ mcp: ".", web: "../app" })).toBe("mcp=.,web=../app");
     expect(normalizeYamlWorkspaces(["/a", "/b"])).toBe("/a,/b");
+    expect(
+      normalizeYamlWorkspaces({
+        mcp: ".",
+        docs: { path: "../docs", mode: "review" },
+      })
+    ).toBe("mcp=.,docs=../docs");
+    expect(
+      extractWorkspaceOverrides({
+        mcp: ".",
+        docs: { path: "../docs", mode: "review", presets: ["git-read"] },
+      })
+    ).toEqual({
+      docs: { mode: "review", presets: ["git-read"] },
+    });
+
+    const policy = getEffectiveWorkspacePolicy(
+      {
+        defaultWorkspace: "mcp",
+        mode: "auto",
+        presets: new Set<CommandPreset>(["git-read", "pkg-run"]),
+        workspaceOverrides: {
+          docs: { mode: "review", presets: ["git-read"] },
+        },
+      },
+      "docs"
+    );
+    expect(policy.mode).toBe("review");
+    expect([...policy.presets]).toEqual(["git-read"]);
+
+    const defaultPolicy = getEffectiveWorkspacePolicy(
+      {
+        defaultWorkspace: "mcp",
+        mode: "auto",
+        presets: new Set<CommandPreset>(["git-read", "pkg-run"]),
+        workspaceOverrides: { docs: { mode: "review" } },
+      },
+      "mcp"
+    );
+    expect(defaultPolicy.mode).toBe("auto");
+    expect([...defaultPolicy.presets]).toEqual(["git-read", "pkg-run"]);
 
     const saved = yamlToSavedConfig({
       publicUrl: "https://example.com",

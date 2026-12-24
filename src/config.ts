@@ -10,7 +10,9 @@ import {
   type PermissionMode,
   type SavedConfig,
   type TunnelProvider,
+  type WorkspaceOverride,
   type YamlConfig,
+  type YamlWorkspaceEntry,
 } from "./types.ts";
 
 export type CliFlags = Record<string, string | boolean>;
@@ -177,19 +179,40 @@ export function normalizeYamlWorkspaces(raw: YamlConfig["workspaces"]): string |
     return cleaned.length > 0 ? cleaned.join(",") : undefined;
   }
   const entries = Object.entries(raw)
-    .map(([name, dir]) => `${name.trim()}=${String(dir).trim()}`)
+    .map(([name, entry]) => {
+      const dir = typeof entry === "string" ? entry : entry?.path;
+      return dir ? `${name.trim()}=${String(dir).trim()}` : "";
+    })
     .filter((s) => s.length > 1);
   return entries.length > 0 ? entries.join(",") : undefined;
 }
 
+export function extractWorkspaceOverrides(
+  raw: YamlConfig["workspaces"]
+): Record<string, WorkspaceOverride> | undefined {
+  if (!raw || Array.isArray(raw)) return undefined;
+  const overrides: Record<string, WorkspaceOverride> = {};
+  for (const [name, entry] of Object.entries(raw)) {
+    if (entry && typeof entry === "object" && (entry.mode !== undefined || entry.presets !== undefined)) {
+      overrides[name.trim()] = {
+        ...(entry.mode !== undefined ? { mode: entry.mode } : {}),
+        ...(entry.presets !== undefined ? { presets: entry.presets } : {}),
+      };
+    }
+  }
+  return Object.keys(overrides).length > 0 ? overrides : undefined;
+}
+
 export function yamlToSavedConfig(yaml: YamlConfig): SavedConfig {
   const opt = yaml.options ?? {};
+  const workspaceOverrides = extractWorkspaceOverrides(yaml.workspaces);
   return {
     ...(yaml.publicUrl !== undefined ? { publicUrl: yaml.publicUrl } : {}),
     ...(yaml.tunnel !== undefined ? { tunnel: yaml.tunnel } : {}),
     ...(yaml.port !== undefined ? { port: yaml.port } : {}),
     ...(yaml.mode !== undefined ? { mode: yaml.mode } : {}),
     ...(yaml.workspaces !== undefined ? { workspaces: normalizeYamlWorkspaces(yaml.workspaces) } : {}),
+    ...(workspaceOverrides ? { workspaceOverrides } : {}),
     ...(yaml.presets !== undefined ? { presets: yaml.presets } : {}),
     ...(yaml.customPresets !== undefined ? { customPresets: yaml.customPresets } : {}),
     ...(opt.maxOutputChars !== undefined ? { maxOutputChars: opt.maxOutputChars } : {}),
@@ -204,18 +227,30 @@ export function yamlToSavedConfig(yaml: YamlConfig): SavedConfig {
 }
 
 export function savedToYamlConfig(saved: SavedConfig, workspacesMap?: Map<string, string>): YamlConfig {
-  let workspaces: Record<string, string> | undefined;
+  let workspaces: Record<string, YamlWorkspaceEntry> | undefined;
+  const applyOverride = (name: string, dir: string): YamlWorkspaceEntry => {
+    const override = saved.workspaceOverrides?.[name];
+    if (override && (override.mode !== undefined || override.presets !== undefined)) {
+      return {
+        path: dir,
+        ...(override.mode !== undefined ? { mode: override.mode } : {}),
+        ...(override.presets !== undefined ? { presets: override.presets } : {}),
+      };
+    }
+    return dir;
+  };
   if (workspacesMap && workspacesMap.size > 0) {
-    workspaces = Object.fromEntries(workspacesMap.entries());
+    workspaces = Object.fromEntries([...workspacesMap.entries()].map(([name, dir]) => [name, applyOverride(name, dir)]));
   } else if (saved.workspaces) {
     workspaces = {};
     for (const entry of saved.workspaces.split(",").map((s) => s.trim()).filter(Boolean)) {
       const eq = entry.indexOf("=");
       if (eq > 0) {
-        workspaces[entry.slice(0, eq).trim()] = entry.slice(eq + 1).trim();
+        const name = entry.slice(0, eq).trim();
+        workspaces[name] = applyOverride(name, entry.slice(eq + 1).trim());
       } else {
         const name = path.basename(path.resolve(entry)) || "default";
-        workspaces[name] = entry;
+        workspaces[name] = applyOverride(name, entry);
       }
     }
   }

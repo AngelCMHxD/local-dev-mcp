@@ -54,12 +54,25 @@ export interface YamlOptionsConfig {
   disabledTools?: string[];
 }
 
+export interface WorkspaceOverride {
+  mode?: PermissionMode;
+  presets?: CommandPreset[];
+}
+
+export type YamlWorkspaceEntry =
+  | string
+  | {
+      path: string;
+      mode?: PermissionMode;
+      presets?: CommandPreset[];
+    };
+
 export interface YamlConfig {
   publicUrl?: string;
   tunnel?: TunnelProvider;
   port?: number;
   mode?: PermissionMode;
-  workspaces?: Record<string, string> | string[];
+  workspaces?: Record<string, YamlWorkspaceEntry> | string[];
   presets?: CommandPreset[];
   customPresets?: CustomPresetsMap;
   options?: YamlOptionsConfig;
@@ -68,6 +81,7 @@ export interface YamlConfig {
 export interface SavedConfig {
   publicUrl?: string;
   workspaces?: string;
+  workspaceOverrides?: Record<string, WorkspaceOverride>;
   mode?: PermissionMode;
   presets?: CommandPreset[];
   customPresets?: CustomPresetsMap;
@@ -87,6 +101,7 @@ export interface RuntimeConfig extends OptimizationConfig {
   port: number;
   publicUrl: string;
   workspaces: Map<string, string>;
+  workspaceOverrides?: Record<string, WorkspaceOverride>;
   defaultWorkspace: string;
   mode: PermissionMode;
   presets: Set<CommandPreset>;

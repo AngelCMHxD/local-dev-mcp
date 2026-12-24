@@ -6,6 +6,7 @@ import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { computeCompactDiff, formatDiffForTerminal, formatDiffStats } from "./diff.ts";
 import {
+  getEffectiveWorkspacePolicy,
   getWorkspaceRoot,
   isCommandInPresets,
   isReadOnlyGit,
@@ -257,8 +258,9 @@ export function createMcpServer(
     ? { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }
     : readAnnotations;
 
-  async function requireWriteApproval(toolName: string, summary: string, detail?: string) {
-    if (cfg.mode !== "review") return;
+  async function requireWriteApproval(toolName: string, summary: string, detail?: string, workspace?: string) {
+    const policy = getEffectiveWorkspacePolicy(cfg, workspace);
+    if (policy.mode !== "review") return;
     const ok = await requestApproval(toolName, summary, detail);
     if (!ok) throw new Error(`Denied by user in terminal: ${summary}`);
   }
@@ -275,7 +277,14 @@ export function createMcpServer(
       },
       async () => {
         const t0 = Date.now();
-        const lines = wsNames.map((name) => `- ${name}${name === cfg.defaultWorkspace ? " (default)" : ""}`);
+        const lines = wsNames.map((name) => {
+          const override = cfg.workspaceOverrides?.[name];
+          const tags: string[] = [];
+          if (name === cfg.defaultWorkspace) tags.push("default");
+          if (override?.mode) tags.push(`mode: ${override.mode}`);
+          if (override?.presets) tags.push(`presets: ${override.presets.join(",")}`);
+          return `- ${name}${tags.length ? ` (${tags.join("; ")})` : ""}`;
+        });
         logActivity(cfg, "list_workspaces", `${wsNames.length} workspace(s)`, t0);
         return {
           content: [{ type: "text", text: `Mode: ${cfg.mode}\nWorkspaces:\n${lines.join("\n")}` }],
@@ -624,7 +633,8 @@ export function createMcpServer(
         await requireWriteApproval(
           "write_file",
           `write_file ${filePath} (${content.length} chars, ${diffStats})`,
-          diffPreview
+          diffPreview,
+          workspace
         );
         await fs.mkdir(path.dirname(target), { recursive: true });
         await fs.writeFile(target, content, "utf8");
@@ -682,7 +692,8 @@ export function createMcpServer(
         await requireWriteApproval(
           "edit_file",
           `edit_file ${filePath} (${editList.length} edit(s), ${totalReplacements} match(es), ${diffStats})`,
-          diffPreview
+          diffPreview,
+          workspace
         );
         await fs.writeFile(target, updated, "utf8");
         logActivity(
@@ -714,7 +725,7 @@ export function createMcpServer(
       async ({ workspace, filePath }) => {
         const t0 = Date.now();
         const target = await resolveWritablePath(cfg, workspace, filePath);
-        await requireWriteApproval("delete_file", `delete_file ${filePath}`);
+        await requireWriteApproval("delete_file", `delete_file ${filePath}`, undefined, workspace);
         await fs.unlink(target);
         logActivity(cfg, "delete_file", filePath, t0);
         return { content: [{ type: "text", text: `Deleted ${filePath}` }] };
@@ -740,7 +751,7 @@ export function createMcpServer(
         const t0 = Date.now();
         const src = await resolveWritablePath(cfg, workspace, fromPath);
         const dst = await resolveWritablePath(cfg, workspace, toPath);
-        await requireWriteApproval("move_file", `move_file ${fromPath} -> ${toPath}`);
+        await requireWriteApproval("move_file", `move_file ${fromPath} -> ${toPath}`, undefined, workspace);
         await fs.mkdir(path.dirname(dst), { recursive: true });
         await fs.rename(src, dst);
         logActivity(cfg, "move_file", `${fromPath} -> ${toPath}`, t0);
@@ -776,22 +787,23 @@ export function createMcpServer(
         const effectiveTimeout = timeoutMs ?? CMD_TIMEOUT_MS;
         const safeCwd = await resolveExistingPath(cfg, workspace, cwd);
         const displayCmd = [command, ...args].join(" ");
-        const safeEnv = buildSafeEnv(cfg.mode, cfg.stripAnsi);
+        const policy = getEffectiveWorkspacePolicy(cfg, workspace);
+        const safeEnv = buildSafeEnv(policy.mode, cfg.stripAnsi);
 
-        if (cfg.mode === "review") {
+        if (policy.mode === "review") {
           if (!isReadOnlyGit(command, args)) {
             const ok = await requestApproval(`cmd:${command}`, `run_command: ${displayCmd}`);
             if (!ok) throw new Error(`Command denied by user: ${displayCmd}`);
           }
-        } else if (cfg.mode === "auto") {
-          if (!isCommandInPresets(cfg.presets, command, args, cfg.customPresets)) {
+        } else if (policy.mode === "auto") {
+          if (!isCommandInPresets(policy.presets, command, args, cfg.customPresets)) {
             const ok = await requestApproval(`cmd:${command}`, `Unlisted command: ${displayCmd}`);
             if (!ok) throw new Error(`Command "${displayCmd}" not in allowlist and was denied.`);
           }
         }
 
         try {
-          const useShell = cfg.mode === "turbo" || cfg.mode === "full";
+          const useShell = policy.mode === "turbo" || policy.mode === "full";
           const { stdout, stderr } = useShell
             ? await execAsync(displayCmd, {
                 cwd: safeCwd,
@@ -882,19 +894,20 @@ export function createMcpServer(
         const t0 = Date.now();
         const safeCwd = await resolveExistingPath(cfg, workspace, cwd);
         const displayCmd = [command, ...args].join(" ");
-        const safeEnv = buildSafeEnv(cfg.mode, cfg.stripAnsi);
+        const policy = getEffectiveWorkspacePolicy(cfg, workspace);
+        const safeEnv = buildSafeEnv(policy.mode, cfg.stripAnsi);
 
-        if (cfg.mode === "review") {
+        if (policy.mode === "review") {
           const ok = await requestApproval(`cmd:${command}`, `start_process: ${displayCmd}`);
           if (!ok) throw new Error(`Process start denied by user: ${displayCmd}`);
-        } else if (cfg.mode === "auto") {
-          if (!isCommandInPresets(cfg.presets, command, args, cfg.customPresets)) {
+        } else if (policy.mode === "auto") {
+          if (!isCommandInPresets(policy.presets, command, args, cfg.customPresets)) {
             const ok = await requestApproval(`cmd:${command}`, `Unlisted background command: ${displayCmd}`);
             if (!ok) throw new Error(`Command "${displayCmd}" not in allowlist and was denied.`);
           }
         }
 
-        const useShell = cfg.mode === "turbo" || cfg.mode === "full";
+        const useShell = policy.mode === "turbo" || policy.mode === "full";
         const info = processManager.start(command, args, safeCwd, safeEnv, useShell);
         logActivity(cfg, "start_process", `${info.id} ${displayCmd.slice(0, 60)}`, t0, `pid ${info.pid ?? "?"}`);
         return {

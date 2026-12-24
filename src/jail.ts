@@ -2,7 +2,25 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { truncateText } from "./optimize.ts";
 import { getBuiltInPresetMap } from "./presets.ts";
-import { MAX_OUTPUT_CHARS, type CommandPreset, type CustomPresetsMap, type RuntimeConfig } from "./types.ts";
+import {
+  MAX_OUTPUT_CHARS,
+  type CommandPreset,
+  type CustomPresetsMap,
+  type PermissionMode,
+  type RuntimeConfig,
+} from "./types.ts";
+
+export function getEffectiveWorkspacePolicy(
+  cfg: Pick<RuntimeConfig, "defaultWorkspace" | "mode" | "presets" | "workspaceOverrides">,
+  workspaceName?: string
+): { mode: PermissionMode; presets: Set<CommandPreset> } {
+  const name = workspaceName || cfg.defaultWorkspace;
+  const override = cfg.workspaceOverrides?.[name];
+  return {
+    mode: override?.mode ?? cfg.mode,
+    presets: override?.presets ? new Set(override.presets) : cfg.presets,
+  };
+}
 
 export function getWorkspaceRoot(cfg: Pick<RuntimeConfig, "workspaces" | "defaultWorkspace">, workspaceName?: string): string {
   const name = workspaceName || cfg.defaultWorkspace;
