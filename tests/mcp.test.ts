@@ -450,6 +450,33 @@ describe("MCP tools optimizations", () => {
     await client.close();
   });
 
+  test("avoids repeating full workspace list across every tool parameter", async () => {
+    const multiCfg = makeRuntimeCfg({
+      workspaces: new Map([
+        ["app", tmpDir],
+        ["nested", path.join(tmpDir, "src")],
+      ]),
+      defaultWorkspace: "app",
+    });
+    const client = await createTestClient(multiCfg);
+    const { tools } = await client.listTools();
+    const listWs = tools.find((t: any) => t.name === "list_workspaces");
+    const readFile = tools.find((t: any) => t.name === "read_file");
+
+    expect(listWs.description).toContain("available: app, nested");
+    expect(listWs.description).toContain("mode: turbo");
+    expect(readFile.inputSchema.properties.workspace.description).toBe('Workspace (default "app").');
+
+    // Calling a non-default workspace and list_workspaces still works identically
+    const wsOut = await client.callTool("list_workspaces", {});
+    expect(wsOut.content[0].text).toContain("- app (default)");
+    expect(wsOut.content[0].text).toContain("- nested");
+
+    const fileOut = await client.callTool("read_file", { workspace: "nested", filePath: "alpha.ts", endLine: 1 });
+    expect(fileOut.content[0].text).toContain("1: line 1");
+    await client.close();
+  });
+
   test("run_command avoids duplicate stderr on failure and strips ANSI", async () => {
     const client = await createTestClient(makeRuntimeCfg());
     const res = await client.callTool("run_command", {

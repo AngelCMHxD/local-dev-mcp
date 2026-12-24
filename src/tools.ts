@@ -199,10 +199,15 @@ export function createMcpServer(cfg: RuntimeConfig, requestApproval: ApprovalFn)
     }
   );
 
+  const isToolEnabled = (name: string) => !cfg.disabledTools.has(name);
+
+  const showAllWorkspacesInParam = !isToolEnabled("list_workspaces") && wsNames.length > 1;
   const workspaceField = z
     .string()
     .optional()
-    .describe(`Workspace (${wsSummary}).`);
+    .describe(
+      showAllWorkspacesInParam ? `Workspace (${wsSummary}).` : `Workspace (default "${cfg.defaultWorkspace}").`
+    );
 
   const readAnnotations = {
     readOnlyHint: true,
@@ -216,8 +221,6 @@ export function createMcpServer(cfg: RuntimeConfig, requestApproval: ApprovalFn)
     ? { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }
     : readAnnotations;
 
-  const isToolEnabled = (name: string) => !cfg.disabledTools.has(name);
-
   async function requireWriteApproval(toolName: string, summary: string) {
     if (cfg.mode !== "review") return;
     const ok = await requestApproval(toolName, summary);
@@ -230,7 +233,7 @@ export function createMcpServer(cfg: RuntimeConfig, requestApproval: ApprovalFn)
       "list_workspaces",
       {
         title: "List workspaces",
-        description: "List workspace names, default workspace, and permission mode.",
+        description: `List workspaces (${wsSummary}; mode: ${cfg.mode}).`,
         inputSchema: z.object({}),
         annotations: readAnnotations,
       },
