@@ -763,6 +763,33 @@ export function attachRuntimeHotkeys(cfg: RuntimeConfig, store?: AuthStore): Hot
 
           cfg.workspaces.set(wsName.trim(), realDir);
           p.log.success(`Added workspace "${wsName.trim()}" -> ${realDir}`);
+
+          const configPath = resolveConfigPath(parseCliArgs(process.argv.slice(2)), process.env);
+          const configFileName = path.basename(configPath);
+          const shouldSave = await p.confirm({
+            message: `Save updated workspaces to ${configFileName}? (comments may be reformatted)`,
+            initialValue: false,
+          });
+          if (!p.isCancel(shouldSave) && shouldSave) {
+            const existing = loadYamlConfig(configPath) ?? {};
+            const baseMode = existing.mode ?? (cfg.mode === "full" ? "turbo" : cfg.mode);
+            saveYamlConfig(
+              savedToYamlConfig(
+                {
+                  ...existing,
+                  publicUrl: existing.publicUrl ?? (cfg.tunnel ? undefined : cfg.publicUrl),
+                  ...(cfg.tunnel ? { tunnel: cfg.tunnel.provider } : {}),
+                  port: existing.port ?? cfg.port,
+                  mode: baseMode,
+                  presets: existing.presets ?? [...cfg.presets],
+                  ...(cfg.workspaceOverrides ? { workspaceOverrides: cfg.workspaceOverrides } : {}),
+                },
+                cfg.workspaces
+              ),
+              configPath
+            );
+            p.log.success(`Saved workspaces to ${configFileName}.`);
+          }
         } finally {
           prompting = false;
           resume();
