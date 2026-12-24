@@ -25,6 +25,7 @@ import { computeCompactDiff, formatDiffForTerminal, formatDiffStats } from "../s
 import { isRipgrepAvailable, searchWithRipgrep } from "../src/ripgrep.ts";
 import { extractCloudflaredUrl, parseTunnelProvider } from "../src/tunnel.ts";
 import { ProcessManager } from "../src/processes.ts";
+import { cyclePermissionMode } from "../src/tui.ts";
 import type { CommandPreset, PermissionMode, RuntimeConfig } from "../src/types.ts";
 
 async function createTestClient(cfg: RuntimeConfig) {
@@ -809,5 +810,14 @@ describe("read_image tool", () => {
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("runtime hotkey helpers", () => {
+  test("cyclePermissionMode cycles review -> auto -> turbo and drops full back to review", () => {
+    expect(cyclePermissionMode("review")).toBe("auto");
+    expect(cyclePermissionMode("auto")).toBe("turbo");
+    expect(cyclePermissionMode("turbo")).toBe("review");
+    expect(cyclePermissionMode("full")).toBe("review");
   });
 });

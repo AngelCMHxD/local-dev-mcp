@@ -90,7 +90,20 @@ All permission checks are enforced locally by the server (Gemini Web browser pro
 | `edit_file` | Targeted search-and-replace (`oldText` → `newText`) or atomic multi-edit (`edits[]`), with CRLF tolerance and uniqueness checks. |
 | `delete_file` | Delete a single file. |
 | `move_file` | Move or rename a file within a workspace. |
-| `run_command` | Execute a command governed by the active permission mode, with ANSI/progress cleanup, deduplicated stderr on errors, repeated-line collapsing, and diagnostic-aware head+tail truncation. |
+| `run_command` | Execute a command governed by the active permission mode (supports optional `timeoutMs` up to 5 min), with ANSI/progress cleanup, deduplicated stderr on errors, repeated-line collapsing, and diagnostic-aware head+tail truncation. |
+| `start_process` | Start a long-running background process (e.g., dev server) governed by permission mode. |
+| `read_process_output` | Read buffered stdout/stderr output and status of a background process. |
+| `stop_process` | Stop a background process started via `start_process`. |
+| `read_image` | Read a workspace image (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`) as a base64 MCP image block. |
+
+### Runtime Hotkeys (interactive TTY)
+
+Press while the server is running:
+- `v` — Toggle verbose logs and compact diff previews
+- `m` — Cycle permission mode (`review` → `auto` → `turbo`)
+- `p` — Mint a new one-time OAuth pairing code
+- `r` — Interactively revoke saved OAuth sessions
+- `?` / `h` — Show hotkey help
 
 ## Configuration
 
@@ -151,6 +164,7 @@ Bun automatically loads `.env` files in the project root:
 │   ├── diff.ts        # Zero-dependency compact diff formatter for verbose logs & approvals
 │   ├── jail.ts        # Multi-workspace path/symlink jail & command preset validator
 │   ├── optimize.ts    # Output cleanup, head+tail truncation, .gitignore/glob matchers & safeEnv
+│   ├── processes.ts   # Background process manager (start/read/stop with ring buffer)
 │   ├── ripgrep.ts     # Optional ripgrep fast-path for search_files (falls back to JS walker)
 │   ├── tools.ts       # MCP tool registrations & terminal activity logger
 │   ├── tui.ts         # Interactive boot setup, live hotkeys & serialized approval gate

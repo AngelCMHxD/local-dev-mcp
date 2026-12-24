@@ -10,7 +10,7 @@ async function main() {
   const store = new AuthStore();
   const cfg = await runBootSetup(store);
   const processManager = new ProcessManager();
-  const hotkeys = attachRuntimeHotkeys(cfg);
+  const hotkeys = attachRuntimeHotkeys(cfg, store);
   const requestApproval = createTerminalApprovalGate(cfg, hotkeys);
 
   const cleanup = () => {
@@ -95,7 +95,9 @@ async function main() {
       setInterval(() => {}, 60_000);
     } else {
       p.note(lines.join("\n"), "Server Running");
-      const hint = process.stdin.isTTY ? " (press 'v' to toggle verbose logs & diffs, Ctrl+C to stop)." : " (Ctrl+C to stop).";
+      const hint = process.stdin.isTTY
+        ? " (press '?' for hotkeys, Ctrl+C to stop)."
+        : " (Ctrl+C to stop).";
       p.outro(`Ready for connections${hint}`);
     }
   });

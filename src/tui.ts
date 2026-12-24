@@ -288,15 +288,29 @@ export interface HotkeyController {
   dispose: () => void;
 }
 
-export function attachRuntimeHotkeys(cfg: RuntimeConfig): HotkeyController {
+const MODE_CYCLE: PermissionMode[] = ["review", "auto", "turbo"];
+
+export function cyclePermissionMode(current: PermissionMode): PermissionMode {
+  const idx = MODE_CYCLE.indexOf(current);
+  if (idx === -1) return "review";
+  return MODE_CYCLE[(idx + 1) % MODE_CYCLE.length]!;
+}
+
+export function attachRuntimeHotkeys(cfg: RuntimeConfig, store?: AuthStore): HotkeyController {
   if (cfg.headless || !process.stdin.isTTY) {
     return { pause: () => {}, resume: () => {}, dispose: () => {} };
   }
 
   let paused = false;
   let disposed = false;
+  let revoking = false;
+
+  const logHotkey = (text: string) => {
+    console.log(process.stdout.isTTY ? `\x1b[2m${text}\x1b[0m` : text);
+  };
 
   const onData = (chunk: Buffer) => {
+    if (revoking) return;
     const key = chunk.toString("utf8");
     if (key === "\u0003") {
       dispose();
@@ -305,12 +319,53 @@ export function attachRuntimeHotkeys(cfg: RuntimeConfig): HotkeyController {
     }
     if (key === "v" || key === "V") {
       cfg.verboseLog = !cfg.verboseLog;
-      const isTty = Boolean(process.stdout.isTTY);
-      const state = cfg.verboseLog ? "ON" : "OFF";
-      const msg = isTty
-        ? `\x1b[2m[verbose log: ${state}]\x1b[0m`
-        : `[verbose log: ${state}]`;
-      console.log(msg);
+      logHotkey(`[verbose log: ${cfg.verboseLog ? "ON" : "OFF"}]`);
+      return;
+    }
+    if (key === "m" || key === "M") {
+      cfg.mode = cyclePermissionMode(cfg.mode);
+      logHotkey(`[mode: ${cfg.mode.toUpperCase()}]`);
+      return;
+    }
+    if ((key === "p" || key === "P") && store) {
+      const code = store.mintPairingCode();
+      console.log(`\nOne-time OAuth Pairing Code:\n  ${code}\n`);
+      return;
+    }
+    if ((key === "r" || key === "R") && store) {
+      if (store.sessions.size === 0) {
+        logHotkey("[no active OAuth sessions]");
+        return;
+      }
+      revoking = true;
+      pause();
+      void (async () => {
+        try {
+          const toRevoke = await p.multiselect({
+            message: `Select OAuth session(s) to REVOKE (space to toggle, enter to confirm):`,
+            required: false,
+            options: [...store.sessions.values()].map((s) => ({
+              value: s.id,
+              label: `${s.id} (created ${s.createdAt.slice(0, 16).replace("T", " ")})`,
+              hint: `last used ${s.lastUsedAt.slice(0, 16).replace("T", " ")}`,
+            })),
+          });
+          if (!p.isCancel(toRevoke) && toRevoke.length > 0) {
+            for (const id of toRevoke) store.sessions.delete(id);
+            store.save();
+            p.log.warn(`Revoked ${toRevoke.length} session(s).`);
+          } else {
+            logHotkey("[no sessions revoked]");
+          }
+        } finally {
+          revoking = false;
+          resume();
+        }
+      })();
+      return;
+    }
+    if (key === "?" || key === "h" || key === "H") {
+      logHotkey("[hotkeys: v=verbose · m=cycle mode (review/auto/turbo) · p=new pairing code · r=revoke sessions · Ctrl+C=stop]");
     }
   };
 
