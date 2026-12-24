@@ -41,6 +41,27 @@ export interface OptimizationConfig {
   disabledTools: Set<string>;
 }
 
+export interface YamlOptionsConfig {
+  maxOutputChars?: number;
+  maxReadLines?: number;
+  respectGitignore?: boolean;
+  stripAnsi?: boolean;
+  compactOutput?: boolean;
+  activityLog?: boolean;
+  verbose?: boolean;
+  disabledTools?: string[];
+}
+
+export interface YamlConfig {
+  publicUrl?: string;
+  tunnel?: TunnelProvider;
+  port?: number;
+  mode?: PermissionMode;
+  workspaces?: Record<string, string> | string[];
+  presets?: CommandPreset[];
+  options?: YamlOptionsConfig;
+}
+
 export interface SavedConfig {
   publicUrl?: string;
   workspaces?: string;
@@ -82,6 +103,7 @@ export type ApprovalFn = (actionKey: string, summary: string, detail?: string) =
 
 export const TOKEN_STORE_PATH = path.resolve(process.cwd(), ".mcp-tokens.json");
 export const CONFIG_STORE_PATH = path.resolve(process.cwd(), ".mcp-config.json");
+export const YAML_CONFIG_PATH = path.resolve(process.cwd(), "config.yaml");
 export const MAX_FILE_BYTES = 256 * 1024;
 export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 export const MAX_OUTPUT_CHARS = 24_000;

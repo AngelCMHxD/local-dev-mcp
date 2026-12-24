@@ -1,12 +1,17 @@
+import path from "node:path";
 import * as p from "@clack/prompts";
 import type { AuthStore } from "./auth.ts";
 import {
   formatWorkspacesEnv,
   loadSavedConfig,
+  loadYamlConfig,
   parseCliArgs,
   parseWorkspaces,
+  resolveConfigPath,
   resolveOptimizationConfig,
   saveConfig,
+  saveYamlConfig,
+  savedToYamlConfig,
 } from "./config.ts";
 import { parseTunnelProvider, startTunnel, type TunnelHandle } from "./tunnel.ts";
 import {
@@ -27,9 +32,13 @@ function abortIfCancelled<T>(val: T): Exclude<T, symbol> {
 
 export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
   const flags = parseCliArgs(process.argv.slice(2));
-  const saved = loadSavedConfig();
+  const configPath = resolveConfigPath(flags, process.env);
+  const configFileName = path.basename(configPath);
+  const yamlConfig = loadYamlConfig(configPath);
+  const saved = yamlConfig ?? loadSavedConfig();
   const opt = resolveOptimizationConfig(flags, process.env, saved);
   const headless = Boolean(flags.yes || process.env.MCP_HEADLESS === "1");
+  const useConfigFlag = Boolean(flags["use-config"]);
   const browserPrompts = Boolean(flags.browserPrompts || process.env.MCP_BROWSER_PROMPTS === "1");
   const port = Number(flags.port ?? process.env.PORT ?? saved.port ?? 3456);
   const tunnelProvider = parseTunnelProvider(flags.tunnel ?? process.env.MCP_TUNNEL ?? saved.tunnel);
@@ -96,6 +105,91 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
 
   // --- Interactive TUI Boot ---
   p.intro("Local Dev MCP Server");
+
+  // Fast path: if config.yaml exists, offer a single-Enter start or edit wizard
+  if (yamlConfig) {
+    const modeLabel =
+      (flags.mode ?? process.env.MCP_MODE ?? saved.mode ?? "auto") === "full"
+        ? "⚠ FULL (UNRESTRICTED — no workspace jail)"
+        : String(flags.mode ?? process.env.MCP_MODE ?? saved.mode ?? "auto").toUpperCase();
+    const previewLines = [
+      `Config:     ${configFileName}`,
+      `URL/Tunnel: ${flags.url ?? process.env.PUBLIC_URL ?? saved.publicUrl ?? (tunnelProvider ? `auto (${tunnelProvider})` : "(unset)")}`,
+      `Port:       ${port}`,
+      `Mode:       ${modeLabel}`,
+      `Workspaces: ${flags.workspaces ?? process.env.WORKSPACE_ROOTS ?? process.env.WORKSPACE_ROOT ?? saved.workspaces ?? process.cwd()}`,
+    ];
+    if (saved.presets?.length) previewLines.push(`Presets:    ${saved.presets.join(", ")}`);
+
+    let bootChoice: "start" | "edit" = "start";
+    if (!useConfigFlag) {
+      p.note(previewLines.join("\n"), `Found ${configFileName}`);
+      bootChoice = abortIfCancelled(
+        await p.select<"start" | "edit">({
+          message: `Start with ${configFileName}?`,
+          initialValue: "start",
+          options: [
+            { value: "start", label: `Start with ${configFileName}`, hint: "Skip setup prompts" },
+            { value: "edit", label: "Edit / run setup prompts", hint: "Pre-filled with current config" },
+          ],
+        })
+      );
+    }
+
+    if (bootChoice === "start") {
+      let tunnel: TunnelHandle | undefined;
+      let publicUrl = String(flags.url ?? process.env.PUBLIC_URL ?? "").replace(/\/+$/, "");
+      if (!publicUrl && tunnelProvider) {
+        const spinner = p.spinner();
+        spinner.start(`Starting ${tunnelProvider} tunnel on port ${port}...`);
+        try {
+          tunnel = await startTunnel(tunnelProvider, port);
+          publicUrl = tunnel.url;
+          spinner.stop(`Tunnel ready: ${publicUrl}`);
+        } catch (err) {
+          spinner.stop(`Failed to start ${tunnelProvider} tunnel.`);
+          throw err;
+        }
+      }
+      if (!publicUrl) {
+        publicUrl = String(saved.publicUrl ?? "").replace(/\/+$/, "");
+      }
+      if (publicUrl) {
+        const rawWs = String(
+          flags.workspaces ??
+            process.env.WORKSPACE_ROOTS ??
+            process.env.WORKSPACE_ROOT ??
+            saved.workspaces ??
+            process.cwd()
+        );
+        const ws = parseWorkspaces(rawWs);
+        const activeMode = String(flags.mode ?? process.env.MCP_MODE ?? saved.mode ?? "auto") as PermissionMode;
+        const defaultPresets = saved.presets?.join(",") ?? "git-read,pkg-run,linters";
+        const activePresets = new Set(
+          String(process.env.MCP_PRESETS ?? defaultPresets)
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean) as CommandPreset[]
+        );
+        if (store.sessions.size === 0 || process.env.MCP_FORCE_PAIR === "1") {
+          store.mintPairingCode();
+        }
+        return {
+          port,
+          publicUrl,
+          workspaces: ws,
+          defaultWorkspace: ws.keys().next().value as string,
+          mode: activeMode,
+          presets: activePresets,
+          browserPrompts,
+          headless: false,
+          ...(tunnel ? { tunnel: { provider: tunnel.provider, stop: tunnel.stop } } : {}),
+          ...opt,
+        };
+      }
+      p.log.warn(`${configFileName} is missing publicUrl/tunnel — launching setup prompts.`);
+    }
+  }
 
   // 1. Saved Token Management
   if (store.sessions.size > 0) {
@@ -234,12 +328,12 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
     presets = new Set(chosen);
   }
 
-  // Save defaults for next boot (preserving optimization preferences)
-  saveConfig({
+  // Build merged config snapshot
+  const mergedSaved = {
     ...saved,
     publicUrl,
     workspaces: formatWorkspacesEnv(workspaces),
-    mode: mode === "full" ? "turbo" : mode, // never persist 'full' as default
+    mode,
     presets: [...presets],
     port,
     maxOutputChars: opt.maxOutputChars,
@@ -251,6 +345,39 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
     verboseLog: opt.verboseLog,
     ...(flags.tunnel !== undefined || process.env.MCP_TUNNEL ? { tunnel: tunnelProvider } : {}),
     ...(opt.disabledTools.size > 0 ? { disabledTools: [...opt.disabledTools] } : {}),
+  };
+
+  // Offer to save/overwrite config.yaml (with explicit confirmation before persisting `full`)
+  const shouldSaveYaml = abortIfCancelled(
+    await p.confirm({
+      message: yamlConfig
+        ? `Overwrite ${configFileName} with these changes? (comments may be reformatted)`
+        : `Save these settings to ${configFileName}?`,
+      initialValue: !yamlConfig,
+    })
+  );
+
+  let persistedMode: PermissionMode = mode === "full" ? "turbo" : mode;
+  if (shouldSaveYaml) {
+    if (mode === "full") {
+      const saveFull = abortIfCancelled(
+        await p.confirm({
+          message: `⚠ Persist FULL (unrestricted) mode to ${configFileName}?`,
+          initialValue: false,
+        })
+      );
+      persistedMode = saveFull ? "full" : "turbo";
+    } else {
+      persistedMode = mode;
+    }
+    saveYamlConfig(savedToYamlConfig({ ...mergedSaved, mode: persistedMode }, workspaces), configPath);
+    p.log.success(`Saved settings to ${configFileName}.`);
+  }
+
+  // Keep .mcp-config.json fallback updated (never silently persisting 'full' there)
+  saveConfig({
+    ...mergedSaved,
+    mode: mode === "full" ? "turbo" : mode,
   });
 
   // 6. Pairing Code

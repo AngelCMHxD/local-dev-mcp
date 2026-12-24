@@ -4,7 +4,16 @@ import os from "node:os";
 import path from "node:path";
 import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { AuthStore, isValidRedirectUri, safeEqual, sha256Base64Url } from "../src/auth.ts";
-import { parseCliArgs, parseWorkspaces, resolveOptimizationConfig } from "../src/config.ts";
+import {
+  loadYamlConfig,
+  normalizeYamlWorkspaces,
+  parseCliArgs,
+  parseWorkspaces,
+  resolveOptimizationConfig,
+  savedToYamlConfig,
+  saveYamlConfig,
+  yamlToSavedConfig,
+} from "../src/config.ts";
 import {
   isCommandInPresets,
   isReadOnlyGit,
@@ -819,5 +828,43 @@ describe("runtime hotkey helpers", () => {
     expect(cyclePermissionMode("auto")).toBe("turbo");
     expect(cyclePermissionMode("turbo")).toBe("review");
     expect(cyclePermissionMode("full")).toBe("review");
+  });
+});
+
+describe("yaml config helpers", () => {
+  test("normalizes workspace objects/arrays and round-trips config.yaml", async () => {
+    expect(normalizeYamlWorkspaces({ mcp: ".", web: "../app" })).toBe("mcp=.,web=../app");
+    expect(normalizeYamlWorkspaces(["/a", "/b"])).toBe("/a,/b");
+
+    const saved = yamlToSavedConfig({
+      publicUrl: "https://example.com",
+      tunnel: "tailscale",
+      port: 4000,
+      mode: "turbo",
+      workspaces: { main: "." },
+      presets: ["git-read", "pkg-run"],
+      options: { verbose: true, maxReadLines: 250, disabledTools: ["delete_file"] },
+    });
+    expect(saved.verboseLog).toBe(true);
+    expect(saved.maxReadLines).toBe(250);
+    expect(saved.workspaces).toBe("main=.");
+    expect(saved.disabledTools).toEqual(["delete_file"]);
+
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "mcp-yaml-test-"));
+    try {
+      const yamlPath = path.join(tmpDir, "config.yaml");
+      expect(loadYamlConfig(yamlPath)).toBeNull();
+      saveYamlConfig(savedToYamlConfig(saved), yamlPath);
+      const loaded = loadYamlConfig(yamlPath);
+      expect(loaded?.publicUrl).toBe("https://example.com");
+      expect(loaded?.tunnel).toBe("tailscale");
+      expect(loaded?.port).toBe(4000);
+      expect(loaded?.mode).toBe("turbo");
+      expect(loaded?.verboseLog).toBe(true);
+      expect(loaded?.maxReadLines).toBe(250);
+      expect(loaded?.disabledTools).toEqual(["delete_file"]);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

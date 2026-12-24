@@ -108,11 +108,17 @@ Press while the server is running:
 
 ## Configuration
 
+Copy [`config.example.yaml`](config.example.yaml) to `config.yaml` for a clean, comment-friendly configuration (gitignored). When `config.yaml` exists, `bun start` shows a summary and lets you press Enter to start or edit it via prompts.
+
+**Precedence:** `CLI flags > env vars > config.yaml > defaults` (with `.mcp-config.json` kept as a fallback if no `config.yaml` exists).
+
 ### CLI Flags
 
 | Flag | Description |
 | :--- | :--- |
 | `-y`, `--yes` | Skip interactive prompts (headless mode). |
+| `--use-config` | Skip the interactive `config.yaml` confirmation prompt and boot directly. |
+| `--config=<path>` | Path to YAML config file (default: `./config.yaml`). |
 | `--url=<https://...>` | Public HTTPS base URL of your tunnel. |
 | `--tunnel=<provider>` | Auto-start a tunnel and detect its HTTPS URL (`tailscale` or `cloudflared`). |
 | `--workspaces=<spec>` | Comma-separated `name=/path` pairs or plain paths. |
@@ -152,6 +158,7 @@ Bun automatically loads `.env` files in the project root:
 - `MCP_ACTIVITY_LOG=0` — Disable live terminal activity log.
 - `MCP_VERBOSE=1` — Start with verbose terminal logs and diff previews enabled.
 - `MCP_DISABLE_TOOLS` — Comma-separated tool names to omit from registration.
+- `MCP_CONFIG` — Path to YAML config file (default: `./config.yaml`).
 
 ## Project Structure
 

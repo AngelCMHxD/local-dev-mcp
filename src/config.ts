@@ -4,8 +4,13 @@ import {
   CONFIG_STORE_PATH,
   DEFAULT_MAX_READ_LINES,
   MAX_OUTPUT_CHARS,
+  YAML_CONFIG_PATH,
+  type CommandPreset,
   type OptimizationConfig,
+  type PermissionMode,
   type SavedConfig,
+  type TunnelProvider,
+  type YamlConfig,
 } from "./types.ts";
 
 export type CliFlags = Record<string, string | boolean>;
@@ -155,6 +160,99 @@ export function loadSavedConfig(filePath = CONFIG_STORE_PATH): SavedConfig {
   } catch {
     return {};
   }
+}
+
+export function resolveConfigPath(flags: CliFlags, env: NodeJS.ProcessEnv): string {
+  const raw =
+    (typeof flags.config === "string" && flags.config.trim()) ||
+    (env.MCP_CONFIG && env.MCP_CONFIG.trim()) ||
+    "";
+  return raw ? path.resolve(process.cwd(), raw) : YAML_CONFIG_PATH;
+}
+
+export function normalizeYamlWorkspaces(raw: YamlConfig["workspaces"]): string | undefined {
+  if (!raw) return undefined;
+  if (Array.isArray(raw)) {
+    const cleaned = raw.map((s) => String(s).trim()).filter(Boolean);
+    return cleaned.length > 0 ? cleaned.join(",") : undefined;
+  }
+  const entries = Object.entries(raw)
+    .map(([name, dir]) => `${name.trim()}=${String(dir).trim()}`)
+    .filter((s) => s.length > 1);
+  return entries.length > 0 ? entries.join(",") : undefined;
+}
+
+export function yamlToSavedConfig(yaml: YamlConfig): SavedConfig {
+  const opt = yaml.options ?? {};
+  return {
+    ...(yaml.publicUrl !== undefined ? { publicUrl: yaml.publicUrl } : {}),
+    ...(yaml.tunnel !== undefined ? { tunnel: yaml.tunnel } : {}),
+    ...(yaml.port !== undefined ? { port: yaml.port } : {}),
+    ...(yaml.mode !== undefined ? { mode: yaml.mode } : {}),
+    ...(yaml.workspaces !== undefined ? { workspaces: normalizeYamlWorkspaces(yaml.workspaces) } : {}),
+    ...(yaml.presets !== undefined ? { presets: yaml.presets } : {}),
+    ...(opt.maxOutputChars !== undefined ? { maxOutputChars: opt.maxOutputChars } : {}),
+    ...(opt.maxReadLines !== undefined ? { maxReadLines: opt.maxReadLines } : {}),
+    ...(opt.respectGitignore !== undefined ? { respectGitignore: opt.respectGitignore } : {}),
+    ...(opt.stripAnsi !== undefined ? { stripAnsi: opt.stripAnsi } : {}),
+    ...(opt.compactOutput !== undefined ? { compactOutput: opt.compactOutput } : {}),
+    ...(opt.activityLog !== undefined ? { activityLog: opt.activityLog } : {}),
+    ...(opt.verbose !== undefined ? { verboseLog: opt.verbose } : {}),
+    ...(opt.disabledTools !== undefined ? { disabledTools: opt.disabledTools } : {}),
+  };
+}
+
+export function savedToYamlConfig(saved: SavedConfig, workspacesMap?: Map<string, string>): YamlConfig {
+  let workspaces: Record<string, string> | undefined;
+  if (workspacesMap && workspacesMap.size > 0) {
+    workspaces = Object.fromEntries(workspacesMap.entries());
+  } else if (saved.workspaces) {
+    workspaces = {};
+    for (const entry of saved.workspaces.split(",").map((s) => s.trim()).filter(Boolean)) {
+      const eq = entry.indexOf("=");
+      if (eq > 0) {
+        workspaces[entry.slice(0, eq).trim()] = entry.slice(eq + 1).trim();
+      } else {
+        const name = path.basename(path.resolve(entry)) || "default";
+        workspaces[name] = entry;
+      }
+    }
+  }
+
+  return {
+    ...(saved.publicUrl ? { publicUrl: saved.publicUrl } : {}),
+    ...(saved.tunnel ? { tunnel: saved.tunnel } : {}),
+    ...(saved.port !== undefined ? { port: saved.port } : {}),
+    ...(saved.mode ? { mode: saved.mode as PermissionMode } : {}),
+    ...(workspaces ? { workspaces } : {}),
+    ...(saved.presets ? { presets: saved.presets as CommandPreset[] } : {}),
+    options: {
+      ...(saved.maxOutputChars !== undefined ? { maxOutputChars: saved.maxOutputChars } : {}),
+      ...(saved.maxReadLines !== undefined ? { maxReadLines: saved.maxReadLines } : {}),
+      ...(saved.respectGitignore !== undefined ? { respectGitignore: saved.respectGitignore } : {}),
+      ...(saved.stripAnsi !== undefined ? { stripAnsi: saved.stripAnsi } : {}),
+      ...(saved.compactOutput !== undefined ? { compactOutput: saved.compactOutput } : {}),
+      ...(saved.activityLog !== undefined ? { activityLog: saved.activityLog } : {}),
+      ...(saved.verboseLog !== undefined ? { verbose: saved.verboseLog } : {}),
+      ...(saved.disabledTools !== undefined ? { disabledTools: saved.disabledTools } : {}),
+    },
+  };
+}
+
+export function loadYamlConfig(filePath = YAML_CONFIG_PATH): SavedConfig | null {
+  if (!fsSync.existsSync(filePath)) return null;
+  const raw = fsSync.readFileSync(filePath, "utf8");
+  const parsed = Bun.YAML.parse(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`Invalid YAML config at ${filePath}: expected a mapping object.`);
+  }
+  return yamlToSavedConfig(parsed as YamlConfig);
+}
+
+export function saveYamlConfig(yaml: YamlConfig, filePath = YAML_CONFIG_PATH): void {
+  const header = "# Local Dev MCP configuration (CLI flags > env vars > config.yaml > defaults)\n";
+  const body = Bun.YAML.stringify(yaml, null, 2);
+  fsSync.writeFileSync(filePath, `${header}${body}\n`, { mode: 0o600 });
 }
 
 export function saveConfig(config: SavedConfig, filePath = CONFIG_STORE_PATH): void {
