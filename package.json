@@ -5,6 +5,7 @@
   "private": true,
   "scripts": {
     "start": "bun src/index.ts",
+    "start:tailscale": "bun scripts/tailscale.ts",
     "test": "bun test",
     "typecheck": "bunx tsc --noEmit"
   },

@@ -49,6 +49,14 @@ bun main.ts
 
 Follow the prompts to review/revoke saved sessions, set your tunnel URL and workspace folders, choose a permission mode, and mint a one-time pairing code. Defaults are saved to `.mcp-config.json` for the next boot (except `full` mode, which is never persisted).
 
+**One-command Tailscale Funnel boot (auto-detects your fixed `*.ts.net` URL, enables `tailscale funnel --bg`, and starts headlessly):**
+
+```bash
+bun run start:tailscale
+# First-time pairing with a new URL (or to mint a fresh OTP):
+bun run start:tailscale --pair
+```
+
 **Headless / programmatic mode:**
 
 ```bash
@@ -140,6 +148,8 @@ Bun automatically loads `.env` files in the project root:
 ```text
 ├── main.ts            # Entrypoint wrapper
 ├── SKILL.md           # Companion skill for token-efficient workflows
+├── scripts/
+│   └── tailscale.ts   # Cross-platform Tailscale Funnel launcher (bun run start:tailscale)
 ├── src/
 │   ├── index.ts       # Express server & Streamable HTTP /mcp endpoint
 │   ├── auth.ts        # AuthStore (.mcp-tokens.json), OAuth 2.1 routes & Bearer middleware
