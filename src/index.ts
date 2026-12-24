@@ -35,7 +35,12 @@ async function main() {
   const hotkeys = attachRuntimeHotkeys(cfg, store);
   const requestApproval = createTerminalApprovalGate(cfg, hotkeys);
 
+  let keepAliveTimer: ReturnType<typeof setInterval> | null = null;
   const cleanup = () => {
+    if (keepAliveTimer) {
+      clearInterval(keepAliveTimer);
+      keepAliveTimer = null;
+    }
     hotkeys.dispose();
     processManager.stopAll();
     cfg.tunnel?.stop();
@@ -118,7 +123,7 @@ async function main() {
 
     if (cfg.headless) {
       console.log(lines.join("\n"));
-      setInterval(() => {}, 60_000);
+      keepAliveTimer = setInterval(() => {}, 60_000);
     } else {
       p.note(lines.join("\n"), "Server Running");
       const hint = process.stdin.isTTY
