@@ -119,6 +119,7 @@ Copy [`config.example.yaml`](config.example.yaml) to `config.yaml` for a clean, 
 | `-y`, `--yes` | Skip interactive prompts (headless mode). |
 | `--use-config` | Skip the interactive `config.yaml` confirmation prompt and boot directly. |
 | `--config=<path>` | Path to YAML config file (default: `./config.yaml`). |
+| `--list-presets` | Print all built-in (and custom) command presets and exit. |
 | `--url=<https://...>` | Public HTTPS base URL of your tunnel. |
 | `--tunnel=<provider>` | Auto-start a tunnel and detect its HTTPS URL (`tailscale` or `cloudflared`). |
 | `--workspaces=<spec>` | Comma-separated `name=/path` pairs or plain paths. |

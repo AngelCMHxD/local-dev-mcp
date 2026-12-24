@@ -2,11 +2,33 @@ import * as p from "@clack/prompts";
 import { NodeStreamableHTTPServerTransport } from "@modelcontextprotocol/node";
 import express, { type Request, type Response } from "express";
 import { AuthStore, createBearerAuthMiddleware, registerOAuthRoutes } from "./auth.ts";
+import { loadYamlConfig, parseCliArgs, resolveConfigPath } from "./config.ts";
+import { loadBuiltInPresets } from "./presets.ts";
 import { ProcessManager } from "./processes.ts";
 import { createMcpServer } from "./tools.ts";
 import { attachRuntimeHotkeys, createTerminalApprovalGate, runBootSetup } from "./tui.ts";
 
 async function main() {
+  const flags = parseCliArgs(process.argv.slice(2));
+  if (flags["list-presets"]) {
+    const configPath = resolveConfigPath(flags, process.env);
+    const yaml = loadYamlConfig(configPath);
+    const builtIns = loadBuiltInPresets();
+    console.log("Built-in presets:");
+    for (const preset of builtIns) {
+      const desc = preset.description ? ` — ${preset.description}` : "";
+      console.log(`  ${preset.name.padEnd(22)} ${preset.label}${desc}`);
+    }
+    const customEntries = Object.entries(yaml?.customPresets ?? {});
+    if (customEntries.length > 0) {
+      console.log("\nCustom presets (from config.yaml):");
+      for (const [name, rules] of customEntries) {
+        console.log(`  ${name.padEnd(22)} ${rules.join(", ")}`);
+      }
+    }
+    process.exit(0);
+  }
+
   const store = new AuthStore();
   const cfg = await runBootSetup(store);
   const processManager = new ProcessManager();
