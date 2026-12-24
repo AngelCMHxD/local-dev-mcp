@@ -165,13 +165,16 @@ Bun automatically loads `.env` files in the project root:
 ```text
 ├── main.ts            # Entrypoint wrapper
 ├── SKILL.md           # Companion skill for token-efficient workflows
+├── config.example.yaml # Example YAML configuration template
+├── presets/           # Built-in auto-mode command presets (*.yaml)
 ├── src/
 │   ├── index.ts       # Express server & Streamable HTTP /mcp endpoint
 │   ├── auth.ts        # AuthStore (.mcp-tokens.json), OAuth 2.1 routes & Bearer middleware
-│   ├── config.ts      # CLI flag parsing, workspace loader & .mcp-config.json persistence
+│   ├── config.ts      # CLI flag parsing, YAML/JSON config loader & workspace parser
 │   ├── diff.ts        # Zero-dependency compact diff formatter for verbose logs & approvals
 │   ├── jail.ts        # Multi-workspace path/symlink jail & command preset validator
 │   ├── optimize.ts    # Output cleanup, head+tail truncation, .gitignore/glob matchers & safeEnv
+│   ├── presets.ts     # Loader for built-in presets/*.yaml definitions
 │   ├── processes.ts   # Background process manager (start/read/stop with ring buffer)
 │   ├── ripgrep.ts     # Optional ripgrep fast-path for search_files (falls back to JS walker)
 │   ├── tools.ts       # MCP tool registrations & terminal activity logger

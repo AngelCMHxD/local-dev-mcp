@@ -36,6 +36,7 @@ import { isRipgrepAvailable, searchWithRipgrep } from "../src/ripgrep.ts";
 import { extractCloudflaredUrl, parseTunnelProvider } from "../src/tunnel.ts";
 import { ProcessManager } from "../src/processes.ts";
 import { cyclePermissionMode } from "../src/tui.ts";
+import { loadBuiltInPresets } from "../src/presets.ts";
 import type { CommandPreset, PermissionMode, RuntimeConfig } from "../src/types.ts";
 
 async function createTestClient(cfg: RuntimeConfig) {
@@ -245,6 +246,15 @@ describe("command presets", () => {
     expect(isCommandInPresets(enabled, "pytest", ["../outside"], customPresets)).toBe(false);
     expect(isCommandInPresets(enabled, "git", ["fetch", "-c", "core.pager=sh"], customPresets)).toBe(false);
     expect(isCommandInPresets(new Set<CommandPreset>(), "pytest", [], customPresets)).toBe(false);
+  });
+
+  test("loads built-in presets from presets/*.yaml", () => {
+    const builtIns = loadBuiltInPresets();
+    const names = builtIns.map((p) => p.name);
+    expect(names).toEqual(["git-read", "git-write", "pkg-run", "pkg-install", "linters"]);
+    const pkgRun = builtIns.find((p) => p.name === "pkg-run");
+    expect(pkgRun?.commands).toContain("bun test");
+    expect(pkgRun?.commands).toContain("npm run typecheck");
   });
 });
 

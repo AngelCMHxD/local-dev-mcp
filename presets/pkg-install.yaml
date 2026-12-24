@@ -1,0 +1,12 @@
+name: pkg-install
+label: Bun / NPM install
+description: install, add, remove
+commands:
+  - bun install
+  - bun add
+  - bun remove
+  - bun i
+  - npm install
+  - npm add
+  - npm remove
+  - npm i

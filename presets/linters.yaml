@@ -1,0 +1,14 @@
+name: linters
+label: Linters & runners
+description: tsc, vitest, jest, eslint, prettier
+commands:
+  - bunx tsc
+  - bunx vitest
+  - bunx jest
+  - bunx eslint
+  - bunx prettier
+  - npx tsc
+  - npx vitest
+  - npx jest
+  - npx eslint
+  - npx prettier

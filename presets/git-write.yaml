@@ -1,0 +1,9 @@
+name: git-write
+label: Git (write)
+description: add, commit, checkout, switch, restore
+commands:
+  - git add
+  - git commit
+  - git checkout
+  - git switch
+  - git restore

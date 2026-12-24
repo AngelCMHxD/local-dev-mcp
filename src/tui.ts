@@ -13,6 +13,7 @@ import {
   saveYamlConfig,
   savedToYamlConfig,
 } from "./config.ts";
+import { loadBuiltInPresets } from "./presets.ts";
 import { parseTunnelProvider, startTunnel, type TunnelHandle } from "./tunnel.ts";
 import {
   APPROVAL_TIMEOUT_MS,
@@ -319,11 +320,11 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
         initialValues: [...presets],
         required: false,
         options: [
-          { value: "git-read", label: "Git (read-only)", hint: "status, diff, log, branch, show" },
-          { value: "git-write", label: "Git (write)", hint: "add, commit, checkout, switch, restore" },
-          { value: "pkg-run", label: "Bun / NPM scripts", hint: "test, lint, build, typecheck" },
-          { value: "pkg-install", label: "Bun / NPM install", hint: "install, add, remove" },
-          { value: "linters", label: "Linters & runners", hint: "tsc, vitest, jest, eslint, prettier" },
+          ...loadBuiltInPresets().map((preset) => ({
+            value: preset.name as CommandPreset,
+            label: preset.label,
+            hint: preset.description || preset.commands.join(", "),
+          })),
           ...Object.entries(saved.customPresets ?? {}).map(([name, rules]) => ({
             value: name as CommandPreset,
             label: `${name} (custom)`,

@@ -1,0 +1,9 @@
+name: git-read
+label: Git (read-only)
+description: status, diff, log, branch, show (read-only flags enforced)
+commands:
+  - git status
+  - git diff
+  - git log
+  - git branch
+  - git show

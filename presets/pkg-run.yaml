@@ -1,0 +1,14 @@
+name: pkg-run
+label: Bun / NPM scripts
+description: test, lint, build, typecheck
+commands:
+  - bun test
+  - npm test
+  - bun run test
+  - bun run lint
+  - bun run build
+  - bun run typecheck
+  - npm run test
+  - npm run lint
+  - npm run build
+  - npm run typecheck

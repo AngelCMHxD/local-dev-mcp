@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { truncateText } from "./optimize.ts";
+import { getBuiltInPresetMap } from "./presets.ts";
 import { MAX_OUTPUT_CHARS, type CommandPreset, type CustomPresetsMap, type RuntimeConfig } from "./types.ts";
 
 export function getWorkspaceRoot(cfg: Pick<RuntimeConfig, "workspaces" | "defaultWorkspace">, workspaceName?: string): string {
@@ -160,42 +161,25 @@ export function isCommandInPresets(
   args: string[],
   customPresets?: CustomPresetsMap
 ): boolean {
-  const sub = args[0] ?? "";
   if (args.some((a) => a.includes("\0") || a.includes(".."))) return false;
   if (cmd === "git" && hasDangerousGitFlag(args)) return false;
 
-  if (presets.has("git-read") && isReadOnlyGit(cmd, args)) return true;
-  if (
-    presets.has("git-write") &&
-    cmd === "git" &&
-    ["add", "commit", "checkout", "switch", "restore"].includes(sub)
-  ) {
-    return true;
-  }
-  if (presets.has("pkg-run") && (cmd === "bun" || cmd === "npm")) {
-    if (sub === "test") return true;
-    if (sub === "run" && ["test", "lint", "build", "typecheck"].includes(args[1] ?? "")) return true;
-  }
-  if (
-    presets.has("pkg-install") &&
-    (cmd === "bun" || cmd === "npm") &&
-    ["install", "add", "remove", "i"].includes(sub)
-  ) {
-    return true;
-  }
-  if (
-    presets.has("linters") &&
-    (cmd === "bunx" || cmd === "npx") &&
-    ["tsc", "vitest", "jest", "eslint", "prettier"].includes(sub)
-  ) {
-    return true;
-  }
-  if (customPresets) {
-    for (const name of presets) {
-      const rules = customPresets[name];
-      if (Array.isArray(rules) && rules.some((rule) => matchesCustomPresetRule(rule, cmd, args))) {
-        return true;
-      }
+  const builtIn = getBuiltInPresetMap();
+  for (const name of presets) {
+    // Keep extra read-only flag validation for git-read (e.g. blocks `git branch -D`)
+    if (name === "git-read") {
+      if (isReadOnlyGit(cmd, args)) return true;
+      continue;
+    }
+
+    const customRules = customPresets?.[name];
+    if (Array.isArray(customRules) && customRules.some((rule) => matchesCustomPresetRule(rule, cmd, args))) {
+      return true;
+    }
+
+    const def = builtIn.get(name);
+    if (def && def.commands.some((rule) => matchesCustomPresetRule(rule, cmd, args))) {
+      return true;
     }
   }
   return false;
