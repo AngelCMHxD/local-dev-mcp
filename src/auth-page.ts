@@ -6,6 +6,7 @@ export interface AuthorizePageParams {
   state: string;
   codeChallenge: string;
   hostname: string;
+  clientName?: string;
 }
 
 export function escapeHtml(s: string): string {
@@ -649,7 +650,14 @@ const THEME_BUTTON_AND_SCRIPT = `
 `;
 
 export function renderAuthorizePage(params: AuthorizePageParams): string {
-  const { clientId, redirectUri, state, codeChallenge, hostname } = params;
+  const { clientId, redirectUri, state, codeChallenge, hostname, clientName } = params;
+  const clientRow = clientName
+    ? `
+        <div class="dest-card stagger-2" style="margin-bottom:0.65rem">
+          <span class="dest-label">Client</span>
+          <span class="dest-host">${escapeHtml(clientName)}</span>
+        </div>`
+    : "";
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -677,6 +685,7 @@ export function renderAuthorizePage(params: AuthorizePageParams): string {
           </div>
         </div>
 
+        ${clientRow}
         <div class="dest-card stagger-2">
           <span class="dest-label">Redirect</span>
           <span class="dest-host">
@@ -794,6 +803,7 @@ if (import.meta.main) {
         state: "preview",
         codeChallenge: "preview_challenge",
         hostname: "gemini.google.com",
+        clientName: "Gemini Web",
       })
     );
   });

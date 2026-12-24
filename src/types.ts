@@ -8,6 +8,7 @@ export type TunnelProvider = "tailscale" | "cloudflared";
 
 export interface RegisteredClient {
   redirect_uris: string[];
+  client_name?: string;
 }
 
 export interface AuthCodeEntry {

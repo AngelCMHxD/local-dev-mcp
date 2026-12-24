@@ -1114,9 +1114,12 @@ describe("OAuth HTTP integration", () => {
       state: "<script>alert(1)</script>",
       codeChallenge: "abc",
       hostname: "example.com",
+      clientName: "Gemini <Web>",
     });
     expect(html).toContain("Approve MCP Connection");
     expect(html).toContain("example.com");
+    expect(html).toContain("Gemini &#60;Web&#62;");
+    expect(html).not.toContain("Gemini <Web>");
     expect(html).not.toContain("<script>alert(1)</script>");
     expect(html).toContain("&#60;script&#62;alert(1)&#60;/script&#62;");
 

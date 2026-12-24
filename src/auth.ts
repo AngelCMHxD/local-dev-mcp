@@ -192,12 +192,15 @@ export function registerOAuthRoutes(app: Express, publicUrl: string, store: Auth
       res.status(400).json({ error: "invalid_client_metadata" });
       return;
     }
+    const rawName = asString(req.body?.client_name)?.trim();
+    const client_name = rawName ? rawName.slice(0, 80) : undefined;
     const client_id = `mcp_${crypto.randomBytes(12).toString("hex")}`;
-    store.clients.set(client_id, { redirect_uris });
+    store.clients.set(client_id, { redirect_uris, ...(client_name ? { client_name } : {}) });
     store.save();
     res.status(201).json({
       client_id,
       redirect_uris,
+      ...(client_name ? { client_name } : {}),
       grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
       token_endpoint_auth_method: "none",
@@ -239,6 +242,7 @@ export function registerOAuthRoutes(app: Express, publicUrl: string, store: Auth
       return;
     }
 
+    const client = store.clients.get(client_id);
     res.type("html").send(
       renderAuthorizePage({
         clientId: client_id,
@@ -246,6 +250,7 @@ export function registerOAuthRoutes(app: Express, publicUrl: string, store: Auth
         state,
         codeChallenge: code_challenge,
         hostname: new URL(redirect_uri).hostname,
+        clientName: client?.client_name,
       })
     );
   });
