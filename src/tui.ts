@@ -1,3 +1,4 @@
+import fsSync from "node:fs";
 import path from "node:path";
 import * as p from "@clack/prompts";
 import type { AuthStore } from "./auth.ts";
@@ -16,11 +17,13 @@ import {
 import { loadBuiltInPresets } from "./presets.ts";
 import { parseTunnelProvider, startTunnel, type TunnelHandle } from "./tunnel.ts";
 import {
+  ALL_TOOL_NAMES,
   APPROVAL_TIMEOUT_MS,
   type ApprovalFn,
   type CommandPreset,
   type PermissionMode,
   type RuntimeConfig,
+  type TunnelProvider,
 } from "./types.ts";
 
 function abortIfCancelled<T>(val: T): Exclude<T, symbol> {
@@ -36,12 +39,14 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
   const configPath = resolveConfigPath(flags, process.env);
   const configFileName = path.basename(configPath);
   const yamlConfig = loadYamlConfig(configPath);
-  const saved = yamlConfig ?? loadSavedConfig();
+  const legacySaved = yamlConfig ? {} : loadSavedConfig();
+  const hasLegacyConfig = !yamlConfig && Object.keys(legacySaved).length > 0;
+  const saved = yamlConfig ?? legacySaved;
   const opt = resolveOptimizationConfig(flags, process.env, saved);
   const headless = Boolean(flags.yes || process.env.MCP_HEADLESS === "1");
   const useConfigFlag = Boolean(flags["use-config"]);
-  const browserPrompts = Boolean(flags.browserPrompts || process.env.MCP_BROWSER_PROMPTS === "1");
-  const port = Number(flags.port ?? process.env.PORT ?? saved.port ?? 3456);
+  let browserPrompts = Boolean(flags.browserPrompts || process.env.MCP_BROWSER_PROMPTS === "1");
+  let port = Number(flags.port ?? process.env.PORT ?? saved.port ?? 3456);
   const tunnelProvider = parseTunnelProvider(flags.tunnel ?? process.env.MCP_TUNNEL ?? saved.tunnel);
 
   store.load();
@@ -195,10 +200,15 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
   }
 
   // 1. Saved Token Management
+  if (hasLegacyConfig) {
+    p.log.info(
+      `Loaded defaults from legacy .mcp-config.json — you can save them to ${configFileName} at the end.`
+    );
+  }
   if (store.sessions.size > 0) {
     const toRevoke = abortIfCancelled(
       await p.multiselect({
-        message: `Found ${store.sessions.size} saved OAuth session(s). Select any to REVOKE (space to toggle, enter to continue):`,
+        message: `Revoke any saved OAuth session(s)? (${store.sessions.size} found · Space to toggle, Enter to keep all)`,
         required: false,
         options: [...store.sessions.values()].map((s) => ({
           value: s.id,
@@ -214,24 +224,26 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
     }
   }
 
-  // 2. Public Tunnel URL (or automatic --tunnel launcher)
-  let tunnel: TunnelHandle | undefined;
-  let publicUrl: string;
-  if (tunnelProvider && !flags.url) {
-    const spinner = p.spinner();
-    spinner.start(`Starting ${tunnelProvider} tunnel on port ${port}...`);
-    try {
-      tunnel = await startTunnel(tunnelProvider, port);
-      publicUrl = tunnel.url;
-      spinner.stop(`Tunnel ready: ${publicUrl}`);
-    } catch (err) {
-      spinner.stop(`Failed to start ${tunnelProvider} tunnel.`);
-      throw err;
-    }
-  } else {
+  // 2. Expose Server (tunnel provider or manual URL) & Port
+  const exposeChoice = abortIfCancelled(
+    await p.select<"tailscale" | "cloudflared" | "manual">({
+      message: "How do you want to expose this server?",
+      initialValue: flags.url ? "manual" : (tunnelProvider ?? "manual"),
+      options: [
+        { value: "tailscale", label: "Auto-start Tailscale Funnel", hint: "Detects your *.ts.net URL" },
+        { value: "cloudflared", label: "Auto-start Cloudflare Tunnel", hint: "Temporary trycloudflare.com URL" },
+        { value: "manual", label: "Manual HTTPS URL", hint: "Enter your own https:// URL" },
+      ],
+    })
+  );
+
+  const selectedTunnel: TunnelProvider | undefined =
+    exposeChoice === "manual" ? undefined : exposeChoice;
+  let publicUrl = "";
+  if (exposeChoice === "manual") {
     publicUrl = abortIfCancelled(
       await p.text({
-        message: "Public HTTPS tunnel URL (e.g. from cloudflared or tailscale funnel):",
+        message: "Public HTTPS tunnel URL:",
         initialValue: String(flags.url ?? process.env.PUBLIC_URL ?? saved.publicUrl ?? ""),
         placeholder: "https://mcp.yourdomain.com",
         validate(v) {
@@ -246,27 +258,98 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
     ).replace(/\/+$/, "");
   }
 
-  // 3. Workspaces
-  const rawWorkspaces = abortIfCancelled(
+  const rawPort = abortIfCancelled(
     await p.text({
-      message: "Workspace folders (comma-separated, optional name=/path):",
-      initialValue: String(
-        flags.workspaces ??
-          process.env.WORKSPACE_ROOTS ??
-          process.env.WORKSPACE_ROOT ??
-          saved.workspaces ??
-          process.cwd()
-      ),
+      message: "Local port:",
+      initialValue: String(port),
       validate(v) {
-        try {
-          parseWorkspaces(v ?? "");
-        } catch (err) {
-          return (err as Error).message;
-        }
+        const n = Number(v);
+        if (!Number.isInteger(n) || n < 1 || n > 65535) return "Enter a port between 1 and 65535";
       },
     })
   );
-  const workspaces = parseWorkspaces(rawWorkspaces);
+  port = Number(rawPort);
+
+  // 3. Workspaces (interactive list manager)
+  const initialWsRaw = String(
+    flags.workspaces ??
+      process.env.WORKSPACE_ROOTS ??
+      process.env.WORKSPACE_ROOT ??
+      saved.workspaces ??
+      process.cwd()
+  );
+  const workspaces = new Map<string, string>();
+  try {
+    for (const [k, v] of parseWorkspaces(initialWsRaw).entries()) {
+      workspaces.set(k, v);
+    }
+  } catch {
+    // Ignore stale saved paths and let the user add valid ones below
+  }
+
+  if (workspaces.size > 0) {
+    const keptNames = abortIfCancelled(
+      await p.multiselect<string>({
+        message: `Workspaces (${workspaces.size} configured · Space to remove, Enter to keep all):`,
+        initialValues: [...workspaces.keys()],
+        required: false,
+        options: [...workspaces.entries()].map(([name, dir]) => ({
+          value: name,
+          label: name,
+          hint: dir,
+        })),
+      })
+    );
+    const keepSet = new Set(keptNames);
+    for (const name of [...workspaces.keys()]) {
+      if (!keepSet.has(name)) workspaces.delete(name);
+    }
+  }
+
+  while (true) {
+    const mustAdd = workspaces.size === 0;
+    const addAnother = mustAdd
+      ? true
+      : abortIfCancelled(
+          await p.confirm({
+            message: "Add a workspace folder?",
+            initialValue: false,
+          })
+        );
+    if (!addAnother) break;
+
+    const rawDir = abortIfCancelled(
+      await p.text({
+        message: "Workspace folder path:",
+        placeholder: process.cwd(),
+        validate(v) {
+          const trimmed = (v ?? "").trim();
+          if (!trimmed) return "Enter a directory path";
+          try {
+            const real = fsSync.realpathSync(path.resolve(trimmed));
+            if (!fsSync.statSync(real).isDirectory()) return "Path is not a directory";
+          } catch {
+            return "Directory does not exist";
+          }
+        },
+      })
+    );
+    const realDir = fsSync.realpathSync(path.resolve(rawDir.trim()));
+    const defaultName = path.basename(realDir) || "default";
+    const wsName = abortIfCancelled(
+      await p.text({
+        message: "Workspace alias:",
+        initialValue: defaultName,
+        validate(v) {
+          const n = (v ?? "").trim();
+          if (!n) return "Alias cannot be empty";
+          if (n.includes(",") || n.includes("=")) return "Alias cannot contain ',' or '='";
+          if (workspaces.has(n)) return `Workspace "${n}" already exists`;
+        },
+      })
+    ).trim();
+    workspaces.set(wsName, realDir);
+  }
 
   // 4. Permission Mode
   let mode = abortIfCancelled(
@@ -301,7 +384,7 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
   if (mode === "full") {
     const confirmed = abortIfCancelled(
       await p.confirm({
-        message: "⚠ FULL ACCESS disables the folder jail and allows arbitrary commands anywhere on disk. Continue?",
+        message: "⚠ Enable FULL ACCESS for this session? (disables workspace jail & runs arbitrary commands)",
         initialValue: false,
       })
     );
@@ -338,10 +421,94 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
     presets = new Set(chosen);
   }
 
-  // Build merged config snapshot
+  // 6. Optional Advanced Options
+  const configureAdvanced = abortIfCancelled(
+    await p.confirm({
+      message: "Configure advanced options? (verbose log, limits, disabled tools, browser prompts)",
+      initialValue: false,
+    })
+  );
+  if (configureAdvanced) {
+    type ToggleKey =
+      | "verboseLog"
+      | "respectGitignore"
+      | "compactOutput"
+      | "stripAnsi"
+      | "activityLog"
+      | "browserPrompts";
+    const initialToggles: ToggleKey[] = [];
+    if (opt.verboseLog) initialToggles.push("verboseLog");
+    if (opt.respectGitignore) initialToggles.push("respectGitignore");
+    if (opt.compactOutput) initialToggles.push("compactOutput");
+    if (opt.stripAnsi) initialToggles.push("stripAnsi");
+    if (opt.activityLog) initialToggles.push("activityLog");
+    if (browserPrompts) initialToggles.push("browserPrompts");
+
+    const enabledToggles = abortIfCancelled(
+      await p.multiselect<ToggleKey>({
+        message: "Toggle options (Space to toggle, Enter to continue):",
+        initialValues: initialToggles,
+        required: false,
+        options: [
+          { value: "activityLog", label: "Activity log", hint: "One-line per-tool log in terminal" },
+          { value: "verboseLog", label: "Verbose log", hint: "Show diffs and command previews by default" },
+          { value: "respectGitignore", label: "Respect .gitignore", hint: "Skip ignored files in list/search" },
+          { value: "compactOutput", label: "Compact output", hint: "Tree/grouped search & log compression" },
+          { value: "stripAnsi", label: "Strip ANSI", hint: "Clean colors/progress bars & set NO_COLOR=1" },
+          { value: "browserPrompts", label: "Browser prompts", hint: "Trigger client-side destructive tool popups" },
+        ],
+      })
+    );
+    const toggleSet = new Set(enabledToggles);
+    opt.activityLog = toggleSet.has("activityLog");
+    opt.verboseLog = toggleSet.has("verboseLog");
+    opt.respectGitignore = toggleSet.has("respectGitignore");
+    opt.compactOutput = toggleSet.has("compactOutput");
+    opt.stripAnsi = toggleSet.has("stripAnsi");
+    browserPrompts = toggleSet.has("browserPrompts");
+
+    const rawMaxLines = abortIfCancelled(
+      await p.text({
+        message: "Default read_file line cap (0 = unlimited):",
+        initialValue: String(opt.maxReadLines),
+        validate(v) {
+          const n = Number(v);
+          if (!Number.isInteger(n) || n < 0) return "Enter a non-negative integer";
+        },
+      })
+    );
+    opt.maxReadLines = Number(rawMaxLines);
+
+    const rawMaxChars = abortIfCancelled(
+      await p.text({
+        message: "Max response characters before truncation (min 500):",
+        initialValue: String(opt.maxOutputChars),
+        validate(v) {
+          const n = Number(v);
+          if (!Number.isInteger(n) || n < 500) return "Enter an integer >= 500";
+        },
+      })
+    );
+    opt.maxOutputChars = Number(rawMaxChars);
+
+    const disabledChoices = abortIfCancelled(
+      await p.autocompleteMultiselect<string>({
+        message: "Disable any tools? (Leave empty to keep all 13 enabled)",
+        placeholder: "Type to filter tools...",
+        maxItems: 10,
+        initialValues: [...opt.disabledTools],
+        required: false,
+        options: ALL_TOOL_NAMES.map((name) => ({ value: name, label: name })),
+      })
+    );
+    opt.disabledTools = new Set(disabledChoices);
+  }
+
+  // Build merged config snapshot (explicitly preserve or clear tunnel)
+  const { tunnel: _oldTunnel, publicUrl: _oldUrl, ...savedWithoutTunnel } = saved;
   const mergedSaved = {
-    ...saved,
-    publicUrl,
+    ...savedWithoutTunnel,
+    ...(selectedTunnel ? { tunnel: selectedTunnel } : { publicUrl }),
     workspaces: formatWorkspacesEnv(workspaces),
     mode,
     presets: [...presets],
@@ -353,16 +520,15 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
     compactOutput: opt.compactOutput,
     activityLog: opt.activityLog,
     verboseLog: opt.verboseLog,
-    ...(flags.tunnel !== undefined || process.env.MCP_TUNNEL ? { tunnel: tunnelProvider } : {}),
-    ...(opt.disabledTools.size > 0 ? { disabledTools: [...opt.disabledTools] } : {}),
+    ...(opt.disabledTools.size > 0 ? { disabledTools: [...opt.disabledTools] } : { disabledTools: [] }),
   };
 
-  // Offer to save/overwrite config.yaml (with explicit confirmation before persisting `full`)
+  // 7. Save to config.yaml (with explicit confirmation before persisting `full`)
   const shouldSaveYaml = abortIfCancelled(
     await p.confirm({
       message: yamlConfig
         ? `Overwrite ${configFileName} with these changes? (comments may be reformatted)`
-        : `Save these settings to ${configFileName}?`,
+        : `Save these settings to ${configFileName} for next time? (No still starts the server)`,
       initialValue: !yamlConfig,
     })
   );
@@ -372,7 +538,7 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
     if (mode === "full") {
       const saveFull = abortIfCancelled(
         await p.confirm({
-          message: `⚠ Persist FULL (unrestricted) mode to ${configFileName}?`,
+          message: `⚠ Also save FULL (unrestricted) mode to ${configFileName} for future boots?`,
           initialValue: false,
         })
       );
@@ -390,7 +556,22 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
     mode: mode === "full" ? "turbo" : mode,
   });
 
-  // 6. Pairing Code
+  // 8. Start auto-tunnel only after setup is confirmed
+  let tunnel: TunnelHandle | undefined;
+  if (selectedTunnel) {
+    const spinner = p.spinner();
+    spinner.start(`Starting ${selectedTunnel} tunnel on port ${port}...`);
+    try {
+      tunnel = await startTunnel(selectedTunnel, port);
+      publicUrl = tunnel.url;
+      spinner.stop(`Tunnel ready: ${publicUrl}`);
+    } catch (err) {
+      spinner.stop(`Failed to start ${selectedTunnel} tunnel.`);
+      throw err;
+    }
+  }
+
+  // 9. Pairing Code
   const shouldMintPairing =
     store.sessions.size === 0
       ? true

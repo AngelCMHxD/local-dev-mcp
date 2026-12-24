@@ -109,6 +109,21 @@ export type ApprovalFn = (actionKey: string, summary: string, detail?: string) =
 export const TOKEN_STORE_PATH = path.resolve(process.cwd(), ".mcp-tokens.json");
 export const CONFIG_STORE_PATH = path.resolve(process.cwd(), ".mcp-config.json");
 export const YAML_CONFIG_PATH = path.resolve(process.cwd(), "config.yaml");
+export const ALL_TOOL_NAMES = [
+  "list_workspaces",
+  "list_files",
+  "search_files",
+  "read_file",
+  "read_image",
+  "write_file",
+  "edit_file",
+  "delete_file",
+  "move_file",
+  "run_command",
+  "start_process",
+  "read_process_output",
+  "stop_process",
+] as const;
 export const MAX_FILE_BYTES = 256 * 1024;
 export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 export const MAX_OUTPUT_CHARS = 24_000;
