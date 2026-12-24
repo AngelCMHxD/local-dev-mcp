@@ -2,8 +2,16 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import express from "express";
 import { InMemoryTransport } from "@modelcontextprotocol/server";
-import { AuthStore, isValidRedirectUri, safeEqual, sha256Base64Url } from "../src/auth.ts";
+import {
+  AuthStore,
+  createBearerAuthMiddleware,
+  isValidRedirectUri,
+  registerOAuthRoutes,
+  safeEqual,
+  sha256Base64Url,
+} from "../src/auth.ts";
 import {
   loadYamlConfig,
   normalizeYamlWorkspaces,
@@ -906,6 +914,150 @@ describe("yaml config helpers", () => {
       expect(loaded?.customPresets).toEqual({ python: ["pytest", "ruff check"] });
       expect(loaded?.disabledTools).toEqual(["delete_file"]);
     } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("OAuth HTTP integration", () => {
+  test("full /register -> /authorize -> /token -> Bearer -> refresh flow & rate limit", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "mcp-oauth-http-"));
+    const publicUrl = "https://mcp.example.test";
+    const store = new AuthStore(path.join(tmpDir, "tokens.json"));
+    const pairingCode = store.mintPairingCode();
+
+    const app = express();
+    app.use(express.json());
+    app.use(express.urlencoded({ extended: false }));
+    registerOAuthRoutes(app, publicUrl, store);
+    app.get("/protected", createBearerAuthMiddleware(publicUrl, store), (_req, res) => {
+      res.json({ ok: true });
+    });
+
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, "127.0.0.1", () => resolve(s));
+    });
+    const addr = server.address();
+    const base = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+
+    try {
+      // 1. Unauthenticated access rejected with 401 + WWW-Authenticate
+      const unauth = await fetch(`${base}/protected`);
+      expect(unauth.status).toBe(401);
+      expect(unauth.headers.get("www-authenticate")).toContain("oauth-protected-resource");
+
+      // 2. Register client
+      const redirectUri = "https://client.example.test/callback";
+      const regRes = await fetch(`${base}/register`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ redirect_uris: [redirectUri] }),
+      });
+      expect(regRes.status).toBe(201);
+      const { client_id } = (await regRes.json()) as { client_id: string };
+
+      const verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+      const challenge = sha256Base64Url(verifier);
+
+      // 3. GET /authorize rejects unregistered redirect URI
+      const badGet = await fetch(
+        `${base}/authorize?client_id=${client_id}&redirect_uri=https://evil.test/cb&code_challenge=${challenge}&code_challenge_method=S256`
+      );
+      expect(badGet.status).toBe(400);
+
+      // 4. GET /authorize renders form for valid client
+      const okGet = await fetch(
+        `${base}/authorize?client_id=${client_id}&redirect_uri=${encodeURIComponent(redirectUri)}&state=xyz&code_challenge=${challenge}&code_challenge_method=S256`
+      );
+      expect(okGet.status).toBe(200);
+
+      // 5. POST /authorize rejects wrong pairing code
+      const wrongCode = await fetch(`${base}/authorize`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          client_id,
+          redirect_uri: redirectUri,
+          state: "xyz",
+          code_challenge: challenge,
+          pairing_code: "wrong-code",
+        }),
+        redirect: "manual",
+      });
+      expect(wrongCode.status).toBe(403);
+
+      // 6. POST /authorize succeeds with valid pairing code
+      const okAuth = await fetch(`${base}/authorize`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          client_id,
+          redirect_uri: redirectUri,
+          state: "xyz",
+          code_challenge: challenge,
+          pairing_code: pairingCode,
+        }),
+        redirect: "manual",
+      });
+      expect(okAuth.status).toBe(302);
+      const loc = new URL(okAuth.headers.get("location")!);
+      expect(loc.searchParams.get("state")).toBe("xyz");
+      expect(loc.searchParams.get("iss")).toBe(publicUrl);
+      const authCode = loc.searchParams.get("code")!;
+
+      // 7. POST /token exchanges code + PKCE verifier
+      const tokRes = await fetch(`${base}/token`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          client_id,
+          code: authCode,
+          redirect_uri: redirectUri,
+          code_verifier: verifier,
+        }),
+      });
+      expect(tokRes.status).toBe(200);
+      const tok = (await tokRes.json()) as { access_token: string; refresh_token: string };
+
+      // 8. Protected route accepts Bearer token
+      const authed = await fetch(`${base}/protected`, {
+        headers: { authorization: `Bearer ${tok.access_token}` },
+      });
+      expect(authed.status).toBe(200);
+
+      // 9. Refresh token grant rotates tokens
+      const refRes = await fetch(`${base}/token`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          client_id,
+          refresh_token: tok.refresh_token,
+        }),
+      });
+      expect(refRes.status).toBe(200);
+      const refTok = (await refRes.json()) as { access_token: string; refresh_token: string };
+      expect(refTok.access_token).not.toBe(tok.access_token);
+
+      // 10. Rate limiter triggers 429 on excessive POST /authorize attempts
+      let saw429 = false;
+      for (let i = 0; i < 12; i++) {
+        const r = await fetch(`${base}/authorize`, {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ client_id, redirect_uri: redirectUri, code_challenge: challenge, pairing_code: "x" }),
+          redirect: "manual",
+        });
+        if (r.status === 429) {
+          expect(r.headers.get("retry-after")).toBeTruthy();
+          saw429 = true;
+          break;
+        }
+      }
+      expect(saw429).toBe(true);
+    } finally {
+      server.close();
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
