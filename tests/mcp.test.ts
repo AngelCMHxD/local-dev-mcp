@@ -436,6 +436,21 @@ describe("MCP tools optimizations", () => {
     expect(explicit.content[0].text).toContain("lines 11-25 of 30]");
     expect(explicit.content[0].text).toContain("25: row 25");
 
+    const toEof = await client.callTool("read_file", {
+      filePath: "src/long.txt",
+      endLine: 0,
+    });
+    expect(toEof.content[0].text).toContain("lines 1-30 of 30]");
+    expect(toEof.content[0].text).toContain("30: row 30");
+
+    const sliceToEof = await client.callTool("read_file", {
+      filePath: "src/long.txt",
+      startLine: 25,
+      endLine: 0,
+    });
+    expect(sliceToEof.content[0].text).toContain("lines 25-30 of 30]");
+    expect(sliceToEof.content[0].text).not.toContain("24: row 24");
+
     const bin = await client.callTool("read_file", { filePath: "binary.dat" });
     expect(bin.isError).toBe(true);
     expect(bin.content[0].text).toContain("binary file");

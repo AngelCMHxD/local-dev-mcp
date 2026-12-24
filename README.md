@@ -85,7 +85,7 @@ All permission checks are enforced locally by the server (Gemini Web browser pro
 | `list_workspaces` | List configured workspace names, default workspace, and active permission mode. |
 | `list_files` | List directory entries (supports recursive `depth` 1–5, `maxEntries`, compact tree format, and `.gitignore`). |
 | `search_files` | Search text/regex across files with grouped output, `include` glob filters, `filesOnly` counts, and `contextLines`; skips binaries, lockfiles, and `.gitignore`. |
-| `read_file` | Read UTF-8 file(s) with line numbers, `startLine`/`endLine` slicing, batch reading (`files[]`, up to 15), binary rejection, and a configurable default line cap (`--max-read-lines`). |
+| `read_file` | Read UTF-8 file(s) with line numbers, `startLine`/`endLine` slicing (`endLine: 0` reads to EOF), batch reading (`files[]`, up to 15), binary rejection, and a configurable default line cap (`--max-read-lines`). |
 | `write_file` | Create a new file or overwrite an existing file. |
 | `edit_file` | Targeted search-and-replace (`oldText` → `newText`) or atomic multi-edit (`edits[]`), with CRLF tolerance and uniqueness checks. |
 | `delete_file` | Delete a single file. |

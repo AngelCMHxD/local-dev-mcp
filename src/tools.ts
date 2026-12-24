@@ -166,7 +166,9 @@ async function readSingleFileSlice(
 
   let capped = false;
   let requestedEnd: number;
-  if (endLine !== undefined) {
+  if (endLine === 0) {
+    requestedEnd = totalLines;
+  } else if (endLine !== undefined) {
     requestedEnd = Math.min(totalLines, Math.max(start, endLine));
   } else if (cfg.maxReadLines > 0 && totalLines - start + 1 > cfg.maxReadLines) {
     requestedEnd = start + cfg.maxReadLines - 1;
@@ -177,7 +179,7 @@ async function readSingleFileSlice(
 
   const slice = lines.slice(start - 1, requestedEnd).map((l, idx) => `${start + idx}: ${l}`);
   const capHint = capped
-    ? ` · capped at ${cfg.maxReadLines} lines; pass startLine=${requestedEnd + 1} to continue`
+    ? ` · capped at ${cfg.maxReadLines} lines; pass startLine=${requestedEnd + 1} to continue or endLine=0 for full file`
     : "";
   const header = `[${filePath} · lines ${start}-${requestedEnd} of ${totalLines}${capHint}]`;
   return {
@@ -494,14 +496,14 @@ export function createMcpServer(cfg: RuntimeConfig, requestApproval: ApprovalFn)
           workspace: workspaceField,
           filePath: z.string().optional().describe("File path (single read)"),
           startLine: z.number().int().min(1).optional().describe("1-based start"),
-          endLine: z.number().int().min(1).optional().describe("1-based inclusive end"),
+          endLine: z.number().int().min(0).optional().describe("1-based inclusive end (0 = EOF)"),
           files: z
             .array(
               z.object({
                 filePath: z.string(),
                 workspace: z.string().optional(),
                 startLine: z.number().int().min(1).optional(),
-                endLine: z.number().int().min(1).optional(),
+                endLine: z.number().int().min(0).optional(),
               })
             )
             .min(1)
