@@ -48,11 +48,24 @@ async function main() {
       .map(([k, v]) => `  ${k}${k === cfg.defaultWorkspace ? " (default)" : ""}: ${v}`)
       .join("\n");
 
+    const optParts = [
+      `readCap=${cfg.maxReadLines === 0 ? "off" : `${cfg.maxReadLines}L`}`,
+      `maxOut=${cfg.maxOutputChars}`,
+      `gitignore=${cfg.respectGitignore ? "on" : "off"}`,
+      `compact=${cfg.compactOutput ? "on" : "off"}`,
+      `ansiStrip=${cfg.stripAnsi ? "on" : "off"}`,
+      `activityLog=${cfg.activityLog ? "on" : "off"}`,
+    ];
+    if (cfg.disabledTools.size > 0) {
+      optParts.push(`disabled=[${[...cfg.disabledTools].join(",")}]`);
+    }
+
     const lines = [
       `Endpoint:   http://127.0.0.1:${cfg.port}/mcp`,
       `Public URL: ${cfg.publicUrl}/mcp`,
       `Mode:       ${cfg.mode.toUpperCase()}`,
       `Sessions:   ${store.sessions.size} active`,
+      `Options:    ${optParts.join(", ")}`,
       `Workspaces:\n${wsList}`,
     ];
     if (store.bootPairingCode) lines.push(`\nOne-time OAuth Pairing Code:\n  ${store.bootPairingCode}`);

@@ -5,6 +5,7 @@ import {
   loadSavedConfig,
   parseCliArgs,
   parseWorkspaces,
+  resolveOptimizationConfig,
   saveConfig,
 } from "./config.ts";
 import {
@@ -26,6 +27,7 @@ function abortIfCancelled<T>(val: T): Exclude<T, symbol> {
 export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
   const flags = parseCliArgs(process.argv.slice(2));
   const saved = loadSavedConfig();
+  const opt = resolveOptimizationConfig(flags, process.env, saved);
   const headless = Boolean(flags.yes || process.env.MCP_HEADLESS === "1");
   const browserPrompts = Boolean(flags.browserPrompts || process.env.MCP_BROWSER_PROMPTS === "1");
   const port = Number(flags.port ?? process.env.PORT ?? saved.port ?? 3456);
@@ -77,6 +79,7 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
       presets,
       browserPrompts,
       headless: true,
+      ...opt,
     };
   }
 
@@ -205,13 +208,21 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
     presets = new Set(chosen);
   }
 
-  // Save defaults for next boot
+  // Save defaults for next boot (preserving optimization preferences)
   saveConfig({
+    ...saved,
     publicUrl,
     workspaces: formatWorkspacesEnv(workspaces),
     mode: mode === "full" ? "turbo" : mode, // never persist 'full' as default
     presets: [...presets],
     port,
+    maxOutputChars: opt.maxOutputChars,
+    maxReadLines: opt.maxReadLines,
+    respectGitignore: opt.respectGitignore,
+    stripAnsi: opt.stripAnsi,
+    compactOutput: opt.compactOutput,
+    activityLog: opt.activityLog,
+    ...(opt.disabledTools.size > 0 ? { disabledTools: [...opt.disabledTools] } : {}),
   });
 
   // 6. Pairing Code
@@ -238,6 +249,7 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
     presets,
     browserPrompts,
     headless: false,
+    ...opt,
   };
 }
 

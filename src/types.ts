@@ -29,15 +29,32 @@ export interface PersistedAuthState {
   sessions: SessionToken[];
 }
 
+export interface OptimizationConfig {
+  maxOutputChars: number;
+  maxReadLines: number;
+  respectGitignore: boolean;
+  stripAnsi: boolean;
+  compactOutput: boolean;
+  activityLog: boolean;
+  disabledTools: Set<string>;
+}
+
 export interface SavedConfig {
   publicUrl?: string;
   workspaces?: string;
   mode?: PermissionMode;
   presets?: CommandPreset[];
   port?: number;
+  maxOutputChars?: number;
+  maxReadLines?: number;
+  respectGitignore?: boolean;
+  stripAnsi?: boolean;
+  compactOutput?: boolean;
+  activityLog?: boolean;
+  disabledTools?: string[];
 }
 
-export interface RuntimeConfig {
+export interface RuntimeConfig extends OptimizationConfig {
   port: number;
   publicUrl: string;
   workspaces: Map<string, string>;
@@ -51,6 +68,9 @@ export interface RuntimeConfig {
 export interface ExecError extends Error {
   stdout?: string;
   stderr?: string;
+  code?: number | string | null;
+  signal?: NodeJS.Signals | null;
+  killed?: boolean;
 }
 
 export type ApprovalFn = (actionKey: string, summary: string) => Promise<boolean>;
@@ -59,6 +79,54 @@ export const TOKEN_STORE_PATH = path.resolve(process.cwd(), ".mcp-tokens.json");
 export const CONFIG_STORE_PATH = path.resolve(process.cwd(), ".mcp-config.json");
 export const MAX_FILE_BYTES = 256 * 1024;
 export const MAX_OUTPUT_CHARS = 24_000;
+export const DEFAULT_MAX_READ_LINES = 400;
 export const CMD_TIMEOUT_MS = 30_000;
 export const APPROVAL_TIMEOUT_MS = 45_000;
 export const IGNORED_DIRS = new Set(["node_modules", ".git", "dist", "build", ".next", ".turbo"]);
+export const IGNORED_SEARCH_FILES = new Set([
+  "bun.lock",
+  "bun.lockb",
+  "package-lock.json",
+  "yarn.lock",
+  "pnpm-lock.yaml",
+  "Cargo.lock",
+  "poetry.lock",
+  "composer.lock",
+  "Gemfile.lock",
+]);
+export const BINARY_EXTENSIONS = new Set([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".webp",
+  ".ico",
+  ".bmp",
+  ".pdf",
+  ".zip",
+  ".tar",
+  ".gz",
+  ".7z",
+  ".rar",
+  ".woff",
+  ".woff2",
+  ".ttf",
+  ".otf",
+  ".eot",
+  ".mp3",
+  ".mp4",
+  ".wav",
+  ".avi",
+  ".mov",
+  ".exe",
+  ".dll",
+  ".so",
+  ".dylib",
+  ".wasm",
+  ".sqlite",
+  ".db",
+  ".pyc",
+  ".class",
+  ".o",
+  ".a",
+]);

@@ -8,14 +8,15 @@ description: Use when working on local repositories connected via the Local Dev 
 Follow this workflow whenever modifying or inspecting local codebases through the Local Dev MCP tools.
 
 ## 1. Orient First (Low-Token Discovery)
-1. Call `list_workspaces` at the start of a session to see available workspace names, the default workspace, and the active permission mode (`review`, `auto`, `turbo`, or `full`).
-2. Use `list_files` to inspect project structure and `search_files` to locate symbols, definitions, or references before reading files.
-3. Pass `startLine` and `endLine` to `read_file` whenever inspecting large files—avoid reading entire files when you only need a specific function or section.
-4. Batch independent read-only calls (`list_files`, `search_files`, `read_file`) concurrently instead of one-by-one.
+1. Check workspace names and mode from the tool descriptions or call `list_workspaces` only when unsure which workspace to target.
+2. Use `list_files` with `depth` (e.g. `depth: 2` or `3`) to map project structure in a single call instead of walking folders one-by-one.
+3. Use `search_files` with `include` (e.g. `"*.ts,*.tsx"`), `filesOnly: true` for broad sweeps, or `contextLines: 2` to inspect hits without extra `read_file` calls.
+4. Pass `startLine` and `endLine` to `read_file` whenever inspecting large files (`endLine: 0` reads through EOF past the default cap)—if a read is capped, follow the returned `startLine` continuation hint instead of re-reading from line 1.
+5. Batch independent read-only calls concurrently, or pass `files: [...]` to `read_file` to read up to 15 files/ranges in a single call.
 
 ## 2. Make Surgical Edits
 - **Read before editing:** Always read the target lines of a file before modifying it so your context is exact.
-- **Prefer `edit_file` over `write_file`:** Use `edit_file` with enough surrounding context for a unique `oldText` match. Only use `write_file` for brand-new files or intentional full rewrites.
+- **Prefer `edit_file` over `write_file`:** Use `edit_file` with enough surrounding context for a unique `oldText` match. When making multiple edits to the same file, pass them in a single `edits: [...]` array so they apply atomically in one call. Only use `write_file` for brand-new files or intentional full rewrites.
 - **Keep refactors clean:** Use `move_file` for renames/relocations and `delete_file` to remove obsolete files rather than leaving dead code behind.
 - **Respect workspace boundaries:** Unless the server is explicitly in `full` mode, keep all paths relative to the workspace root and never attempt to write to `.git/` or `.env*` files.
 
