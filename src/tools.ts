@@ -8,6 +8,7 @@ import {
   getWorkspaceRoot,
   isCommandInPresets,
   isReadOnlyGit,
+  isSensitiveEnvFile,
   resolveExistingPath,
   resolveWritablePath,
 } from "./jail.ts";
@@ -378,6 +379,7 @@ export function createMcpServer(cfg: RuntimeConfig, requestApproval: ApprovalFn)
                 : matcher;
               await walk(full, childMatcher);
             } else if (e.isFile()) {
+              if (cfg.mode !== "full" && isSensitiveEnvFile(e.name)) continue;
               if (isBinaryExtension(e.name) || isNoisySearchFile(e.name)) continue;
               if (includeFilter && !includeFilter(relPosix)) continue;
 

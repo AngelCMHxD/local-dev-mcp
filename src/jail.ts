@@ -16,6 +16,14 @@ export function isInsideRoot(targetRealPath: string, root: string): boolean {
   return targetRealPath === root || targetRealPath.startsWith(root + path.sep);
 }
 
+const SAFE_ENV_FILES = new Set([".env.example", ".env.sample", ".env.template"]);
+
+export function isSensitiveEnvFile(filePath: string): boolean {
+  const base = path.basename(filePath).toLowerCase();
+  if (SAFE_ENV_FILES.has(base)) return false;
+  return base === ".env" || base.startsWith(".env.");
+}
+
 export async function resolveExistingPath(
   cfg: Pick<RuntimeConfig, "workspaces" | "defaultWorkspace" | "mode">,
   workspaceName: string | undefined,
@@ -30,9 +38,15 @@ export async function resolveExistingPath(
   if (!isInsideRoot(candidate, root)) {
     throw new Error("Access denied: path escapes workspace root.");
   }
+  if (isSensitiveEnvFile(candidate)) {
+    throw new Error("Access denied: reading .env files is blocked.");
+  }
   const real = await fs.realpath(candidate);
   if (!isInsideRoot(real, root)) {
     throw new Error("Access denied: symlink escapes workspace root.");
+  }
+  if (isSensitiveEnvFile(real)) {
+    throw new Error("Access denied: reading .env files is blocked.");
   }
   return real;
 }
@@ -89,19 +103,52 @@ export async function resolveWritablePath(
 }
 
 const READ_ONLY_GIT_SUBS = new Set(["status", "diff", "log", "branch", "show"]);
+const READ_ONLY_BRANCH_FLAGS = new Set([
+  "-a",
+  "--all",
+  "-r",
+  "--remotes",
+  "-v",
+  "-vv",
+  "--verbose",
+  "--list",
+  "--show-current",
+  "--merged",
+  "--no-merged",
+]);
+
+function hasDangerousGitFlag(args: string[]): boolean {
+  return args.some(
+    (a) =>
+      a === "-c" ||
+      a.startsWith("-c=") ||
+      a === "--exec-path" ||
+      a.startsWith("--exec-path=") ||
+      a === "--output" ||
+      a.startsWith("--output=") ||
+      a === "--ext-diff" ||
+      a === "--config-env" ||
+      a.startsWith("--config-env=")
+  );
+}
 
 export function isReadOnlyGit(cmd: string, args: string[]): boolean {
-  return (
-    cmd === "git" &&
-    READ_ONLY_GIT_SUBS.has(args[0] ?? "") &&
-    !args.some((a) => a === "-c" || a.startsWith("--exec-path"))
-  );
+  if (cmd !== "git") return false;
+  const sub = args[0] ?? "";
+  if (!READ_ONLY_GIT_SUBS.has(sub)) return false;
+  if (hasDangerousGitFlag(args)) return false;
+  if (sub === "branch" && args.length > 1) {
+    return args
+      .slice(1)
+      .every((a) => READ_ONLY_BRANCH_FLAGS.has(a) || a.startsWith("--format=") || a.startsWith("--sort="));
+  }
+  return true;
 }
 
 export function isCommandInPresets(presets: Set<CommandPreset>, cmd: string, args: string[]): boolean {
   const sub = args[0] ?? "";
   if (args.some((a) => a.includes("\0") || a.includes(".."))) return false;
-  if (cmd === "git" && args.some((a) => a === "-c" || a.startsWith("--exec-path"))) return false;
+  if (cmd === "git" && hasDangerousGitFlag(args)) return false;
 
   if (presets.has("git-read") && isReadOnlyGit(cmd, args)) return true;
   if (

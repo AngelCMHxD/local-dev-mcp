@@ -188,9 +188,9 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
     }
   }
 
-  // 5. Command Presets (only needed for review / auto)
+  // 5. Command Presets (only needed for auto)
   let presets = new Set<CommandPreset>(saved.presets ?? ["git-read", "pkg-run", "linters"]);
-  if (mode === "review" || mode === "auto") {
+  if (mode === "auto") {
     const chosen = abortIfCancelled(
       await p.multiselect<CommandPreset>({
         message: "Select allowlisted command presets:",

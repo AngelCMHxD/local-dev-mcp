@@ -33,7 +33,10 @@ export function isValidRedirectUri(uri: unknown): uri is string {
 }
 
 export class AuthStore {
+  static readonly MAX_PAIRING_FAILURES = 5;
+
   public bootPairingCode: string | null = null;
+  private pairingFailures = 0;
   public readonly clients = new Map<string, RegisteredClient>();
   public readonly authCodes = new Map<string, AuthCodeEntry>();
   public readonly sessions = new Map<string, SessionToken>();
@@ -60,20 +63,41 @@ export class AuthStore {
   }
 
   mintPairingCode(): string {
+    this.pairingFailures = 0;
     this.bootPairingCode = crypto.randomBytes(18).toString("base64url");
     return this.bootPairingCode;
   }
 
+  consumePairingCode(candidate: string): { ok: boolean; locked?: boolean } {
+    if (!this.bootPairingCode) return { ok: false };
+    if (safeEqual(candidate, this.bootPairingCode)) {
+      this.bootPairingCode = null;
+      this.pairingFailures = 0;
+      return { ok: true };
+    }
+    this.pairingFailures += 1;
+    if (this.pairingFailures >= AuthStore.MAX_PAIRING_FAILURES) {
+      this.bootPairingCode = null;
+      return { ok: false, locked: true };
+    }
+    return { ok: false };
+  }
+
+  isRegisteredClientRedirect(client_id: string, redirect_uri: string): boolean {
+    const client = this.clients.get(client_id);
+    return Boolean(client && client.redirect_uris.includes(redirect_uri));
+  }
+
   findSessionByAccessToken(token: string): SessionToken | undefined {
     for (const s of this.sessions.values()) {
-      if (s.access_token === token) return s;
+      if (safeEqual(s.access_token, token)) return s;
     }
     return undefined;
   }
 
   findSessionByRefreshToken(token: string): SessionToken | undefined {
     for (const s of this.sessions.values()) {
-      if (s.refresh_token === token) return s;
+      if (safeEqual(s.refresh_token, token)) return s;
     }
     return undefined;
   }
@@ -154,6 +178,10 @@ export function registerOAuthRoutes(app: Express, publicUrl: string, store: Auth
       res.status(400).send("Missing or invalid OAuth 2.1 / PKCE (S256) parameters.");
       return;
     }
+    if (!store.isRegisteredClientRedirect(client_id, redirect_uri)) {
+      res.status(400).send("Unknown client_id or unregistered redirect_uri.");
+      return;
+    }
     if (!store.bootPairingCode) {
       res.status(403).send("No active pairing code. Restart the server to mint a new one.");
       return;
@@ -188,12 +216,21 @@ export function registerOAuthRoutes(app: Express, publicUrl: string, store: Auth
       res.status(400).send("Invalid OAuth parameters.");
       return;
     }
-    if (!store.bootPairingCode || !safeEqual(pairing_code, store.bootPairingCode)) {
+    if (!store.isRegisteredClientRedirect(client_id, redirect_uri)) {
+      res.status(400).send("Unknown client_id or unregistered redirect_uri.");
+      return;
+    }
+    const result = store.consumePairingCode(pairing_code);
+    if (!result.ok) {
+      if (result.locked) {
+        console.warn("Pairing code locked after too many failed attempts.");
+        res.status(403).send("Pairing code locked after too many failed attempts. Restart the server to mint a new one.");
+        return;
+      }
       res.status(403).send("Invalid or already-used pairing code.");
       return;
     }
 
-    store.bootPairingCode = null;
     const code = crypto.randomBytes(24).toString("base64url");
     store.authCodes.set(code, { client_id, redirect_uri, code_challenge, expMs: Date.now() + 120_000 });
 
@@ -206,6 +243,7 @@ export function registerOAuthRoutes(app: Express, publicUrl: string, store: Auth
 
   app.post("/token", (req: Request, res: Response) => {
     const grant_type = asString(req.body?.grant_type);
+    const client_id = asString(req.body?.client_id);
     const code = asString(req.body?.code);
     const code_verifier = asString(req.body?.code_verifier);
     const redirect_uri = asString(req.body?.redirect_uri);
@@ -217,6 +255,7 @@ export function registerOAuthRoutes(app: Express, publicUrl: string, store: Auth
       if (
         !entry ||
         entry.expMs < Date.now() ||
+        (client_id && client_id !== entry.client_id) ||
         entry.redirect_uri !== redirect_uri ||
         !code_verifier ||
         !safeEqual(sha256Base64Url(code_verifier), entry.code_challenge)
@@ -230,7 +269,7 @@ export function registerOAuthRoutes(app: Express, publicUrl: string, store: Auth
 
     if (grant_type === "refresh_token") {
       const session = refresh_token ? store.findSessionByRefreshToken(refresh_token) : undefined;
-      if (!session) {
+      if (!session || (client_id && client_id !== session.client_id)) {
         res.status(400).json({ error: "invalid_grant" });
         return;
       }

@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { InMemoryTransport } from "@modelcontextprotocol/server";
-import { isValidRedirectUri, safeEqual, sha256Base64Url } from "../src/auth.ts";
+import { AuthStore, isValidRedirectUri, safeEqual, sha256Base64Url } from "../src/auth.ts";
 import { parseCliArgs, parseWorkspaces, resolveOptimizationConfig } from "../src/config.ts";
 import {
   isCommandInPresets,
@@ -79,10 +79,14 @@ describe("folder jail", () => {
     await fs.mkdir(workspaceDir, { recursive: true });
     await fs.mkdir(outsideDir, { recursive: true });
     await fs.writeFile(path.join(workspaceDir, "hello.txt"), "hi");
+    await fs.writeFile(path.join(workspaceDir, ".env"), "SECRET=123");
+    await fs.writeFile(path.join(workspaceDir, ".env.local"), "LOCAL_SECRET=456");
+    await fs.writeFile(path.join(workspaceDir, ".env.example"), "SECRET=");
     await fs.writeFile(path.join(outsideDir, "secret.txt"), "nope");
     try {
       await fs.symlink(path.join(outsideDir, "secret.txt"), path.join(workspaceDir, "escape-link.txt"));
       await fs.symlink(outsideDir, path.join(workspaceDir, "escape-dir"));
+      await fs.symlink(path.join(workspaceDir, ".env"), path.join(workspaceDir, "env-link.txt"));
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "EPERM") {
         symlinksSupported = false;
@@ -142,6 +146,25 @@ describe("folder jail", () => {
     );
   });
 
+  test("blocks reading sensitive .env files and symlinks to them, allows .env.example", async () => {
+    await expect(resolveExistingPath(makeCfg(), "main", ".env")).rejects.toThrow(
+      "reading .env files is blocked"
+    );
+    await expect(resolveExistingPath(makeCfg(), "main", ".env.local")).rejects.toThrow(
+      "reading .env files is blocked"
+    );
+    if (symlinksSupported) {
+      await expect(resolveExistingPath(makeCfg(), "main", "env-link.txt")).rejects.toThrow(
+        "reading .env files is blocked"
+      );
+    }
+    const example = await resolveExistingPath(makeCfg(), "main", ".env.example");
+    expect(example).toBe(path.join(workspaceDir, ".env.example"));
+
+    const fullEnv = await resolveExistingPath(makeCfg("full"), "main", ".env");
+    expect(fullEnv).toBe(path.join(workspaceDir, ".env"));
+  });
+
   test("full mode bypasses jail", async () => {
     const outsideTarget = path.join(outsideDir, "secret.txt");
     const resolved = await resolveExistingPath(makeCfg("full"), "main", outsideTarget);
@@ -160,6 +183,22 @@ describe("command presets", () => {
     expect(isReadOnlyGit("git", ["diff", "HEAD"])).toBe(true);
     expect(isReadOnlyGit("git", ["status", "-c", "core.pager=sh"])).toBe(false);
     expect(isReadOnlyGit("git", ["push"])).toBe(false);
+  });
+
+  test("blocks dangerous git flags and mutating branch invocations", () => {
+    expect(isReadOnlyGit("git", ["diff", "--output=pwn.txt"])).toBe(false);
+    expect(isReadOnlyGit("git", ["show", "--output=pwn.txt"])).toBe(false);
+    expect(isReadOnlyGit("git", ["log", "--output=pwn.txt"])).toBe(false);
+    expect(isReadOnlyGit("git", ["diff", "--ext-diff"])).toBe(false);
+    expect(isReadOnlyGit("git", ["branch", "-D", "main"])).toBe(false);
+    expect(isReadOnlyGit("git", ["branch", "new-branch"])).toBe(false);
+
+    expect(isReadOnlyGit("git", ["branch"])).toBe(true);
+    expect(isReadOnlyGit("git", ["branch", "-a"])).toBe(true);
+    expect(isReadOnlyGit("git", ["branch", "--show-current"])).toBe(true);
+
+    expect(isCommandInPresets(presets, "git", ["diff", "--output=pwn.txt"])).toBe(false);
+    expect(isCommandInPresets(presets, "git", ["diff", "--ext-diff"])).toBe(false);
   });
 
   test("respects preset allowlists", () => {
@@ -220,6 +259,37 @@ describe("auth & config helpers", () => {
 
     const ws = parseWorkspaces(`mcp=${process.cwd()}`);
     expect(ws.has("mcp")).toBe(true);
+  });
+
+  test("AuthStore validates registered client redirects, pairing lockout, and token lookup", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "mcp-auth-test-"));
+    try {
+      const store = new AuthStore(path.join(tmpDir, "tokens.json"));
+      store.clients.set("client_1", { redirect_uris: ["https://example.com/cb"] });
+
+      expect(store.isRegisteredClientRedirect("client_1", "https://example.com/cb")).toBe(true);
+      expect(store.isRegisteredClientRedirect("unknown", "https://example.com/cb")).toBe(false);
+      expect(store.isRegisteredClientRedirect("client_1", "https://evil.com/cb")).toBe(false);
+
+      const code = store.mintPairingCode();
+      expect(store.consumePairingCode(code)).toEqual({ ok: true });
+      expect(store.consumePairingCode(code)).toEqual({ ok: false });
+
+      store.mintPairingCode();
+      for (let i = 0; i < AuthStore.MAX_PAIRING_FAILURES - 1; i++) {
+        expect(store.consumePairingCode("wrong")).toEqual({ ok: false });
+      }
+      expect(store.consumePairingCode("wrong")).toEqual({ ok: false, locked: true });
+      expect(store.bootPairingCode).toBeNull();
+
+      const issued = store.issueSessionTokens("client_1");
+      expect(store.findSessionByAccessToken(issued.access_token)?.client_id).toBe("client_1");
+      expect(store.findSessionByAccessToken("wrong")).toBeUndefined();
+      expect(store.findSessionByRefreshToken(issued.refresh_token)?.client_id).toBe("client_1");
+      expect(store.findSessionByRefreshToken("wrong")).toBeUndefined();
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });
 

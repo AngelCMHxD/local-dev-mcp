@@ -18,7 +18,7 @@ Follow this workflow whenever modifying or inspecting local codebases through th
 - **Read before editing:** Always read the target lines of a file before modifying it so your context is exact.
 - **Prefer `edit_file` over `write_file`:** Use `edit_file` with enough surrounding context for a unique `oldText` match. When making multiple edits to the same file, pass them in a single `edits: [...]` array so they apply atomically in one call. Only use `write_file` for brand-new files or intentional full rewrites.
 - **Keep refactors clean:** Use `move_file` for renames/relocations and `delete_file` to remove obsolete files rather than leaving dead code behind.
-- **Respect workspace boundaries:** Unless the server is explicitly in `full` mode, keep all paths relative to the workspace root and never attempt to write to `.git/` or `.env*` files.
+- **Respect workspace boundaries:** Unless the server is explicitly in `full` mode, keep all paths relative to the workspace root and never attempt to read/write `.env*` files or write to `.git/`.
 
 ## 3. Verify With `run_command`
 - Before running build/test commands, check `package.json` (or the repo's build config) so you run the project's actual scripts (`bun test`, `bun run typecheck`, `npm test`, etc.).
