@@ -110,6 +110,7 @@ describe("folder jail", () => {
     await fs.writeFile(path.join(workspaceDir, ".env"), "SECRET=123");
     await fs.writeFile(path.join(workspaceDir, ".env.local"), "LOCAL_SECRET=456");
     await fs.writeFile(path.join(workspaceDir, ".env.example"), "SECRET=");
+    await fs.writeFile(path.join(workspaceDir, ".mcp-tokens.json"), '{"sessions":[]}');
     await fs.writeFile(path.join(outsideDir, "secret.txt"), "nope");
     try {
       await fs.symlink(path.join(outsideDir, "secret.txt"), path.join(workspaceDir, "escape-link.txt"));
@@ -172,6 +173,9 @@ describe("folder jail", () => {
     await expect(resolveWritablePath(makeCfg(), "main", ".env.local")).rejects.toThrow(
       ".env files is blocked"
     );
+    await expect(resolveWritablePath(makeCfg(), "main", ".mcp-tokens.json")).rejects.toThrow(
+      ".mcp-tokens.json is blocked"
+    );
   });
 
   test("blocks reading sensitive .env files and symlinks to them, allows .env.example", async () => {
@@ -191,6 +195,12 @@ describe("folder jail", () => {
 
     const fullEnv = await resolveExistingPath(makeCfg("full"), "main", ".env");
     expect(fullEnv).toBe(path.join(workspaceDir, ".env"));
+
+    await expect(resolveExistingPath(makeCfg(), "main", ".mcp-tokens.json")).rejects.toThrow(
+      "reading .mcp-tokens.json is blocked"
+    );
+    const fullTokens = await resolveExistingPath(makeCfg("full"), "main", ".mcp-tokens.json");
+    expect(fullTokens).toBe(path.join(workspaceDir, ".mcp-tokens.json"));
   });
 
   test("full mode bypasses jail", async () => {
