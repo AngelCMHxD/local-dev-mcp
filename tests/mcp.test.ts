@@ -702,6 +702,21 @@ describe("MCP tools optimizations", () => {
     expect(occurrences).toBe(1);
     await client.close();
   });
+
+  test("run_command passes args[] directly without shell interpolation in turbo mode", async () => {
+    const client = await createTestClient(makeRuntimeCfg({ mode: "turbo" }));
+    const res = await client.callTool("run_command", {
+      command: "bun",
+      args: ["-e", "const fn = x => x; console.log(fn('hello world > should_not_create'))"],
+    });
+    expect(res.isError).toBeUndefined();
+    expect(res.content[0].text).toContain("hello world > should_not_create");
+    const createdFile = await fs
+      .stat(path.join(tmpDir, "should_not_create"))
+      .then(() => true, () => false);
+    expect(createdFile).toBe(false);
+    await client.close();
+  });
 });
 
 describe("diff preview & verbose log config", () => {
