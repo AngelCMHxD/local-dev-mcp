@@ -19,6 +19,7 @@ import {
   cleanCommandOutput,
   compileIncludeFilter,
   compressCommandOutput,
+  formatBatchReadOutput,
   GitignoreMatcher,
   isBinaryBuffer,
   isBinaryExtension,
@@ -580,14 +581,17 @@ export function createMcpServer(
                   item.startLine,
                   item.endLine
                 );
-                return text;
+                return { filePath: item.filePath, text };
               } catch (err) {
-                return `[${item.filePath} · ERROR: ${(err as Error).message}]`;
+                return {
+                  filePath: item.filePath,
+                  text: `[${item.filePath} · ERROR: ${(err as Error).message}]`,
+                };
               }
             })
           );
           logActivity(cfg, "read_file", `${files.length} file(s)`, t0);
-          return { content: [{ type: "text", text: truncateText(results.join("\n\n"), cfg.maxOutputChars) }] };
+          return { content: [{ type: "text", text: formatBatchReadOutput(results, cfg.maxOutputChars) }] };
         }
 
         if (!filePath) {
@@ -935,12 +939,17 @@ export function createMcpServer(
         const res = processManager.readOutput(processId, tailLines);
         const state = res.running ? "running" : `exited (${res.exitCode ?? res.signal ?? "unknown"})`;
         const cleaned = cleanCommandOutput(res.output, cfg.stripAnsi);
+        const header = `[${processId} · ${state}]`;
+        const bodyBudget = cfg.maxOutputChars > 0 ? Math.max(1, cfg.maxOutputChars - header.length - 1) : 0;
+        const body = cleaned
+          ? compressCommandOutput(cleaned, bodyBudget, cfg.compactOutput)
+          : "(no output yet)";
         logActivity(cfg, "read_process_output", `${processId} · ${state}`, t0);
         return {
           content: [
             {
               type: "text",
-              text: truncateText(`[${processId} · ${state}]\n${cleaned || "(no output yet)"}`, cfg.maxOutputChars),
+              text: `${header}\n${body}`,
             },
           ],
         };
@@ -997,7 +1006,7 @@ export function createMcpServer(
           const state = proc.running ? "running" : `exited (${proc.exitCode ?? proc.signal ?? "unknown"})`;
           return `- ${proc.id} [${state}] pid=${proc.pid ?? "?"}: ${proc.command}`;
         });
-        return { content: [{ type: "text", text: lines.join("\n") }] };
+        return { content: [{ type: "text", text: truncateText(lines.join("\n"), cfg.maxOutputChars) }] };
       }
     );
   }

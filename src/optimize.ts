@@ -96,6 +96,53 @@ export function truncateText(
   return `${text.slice(0, headEnd)}\n\n...[omitted ${omitted.length} chars (~${omittedLines} lines)]...\n\n${text.slice(tailStart)}`;
 }
 
+export interface BatchReadEntry {
+  filePath: string;
+  text: string;
+}
+
+export function formatBatchReadOutput(
+  entries: ReadonlyArray<BatchReadEntry>,
+  maxChars: number
+): string {
+  const joined = entries.map((e) => e.text).join("\n\n");
+  if (maxChars <= 0 || joined.length <= maxChars) return joined;
+
+  const truncatedFiles: string[] = [];
+  const omittedFiles: string[] = [];
+  let offset = 0;
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
+    const sepLen = i === 0 ? 0 : 2;
+    const start = offset + sepLen;
+    const end = start + entry.text.length;
+
+    if (end > maxChars) {
+      if (start < maxChars) {
+        truncatedFiles.push(entry.filePath);
+      } else {
+        omittedFiles.push(entry.filePath);
+      }
+    }
+    offset = end;
+  }
+
+  const uniqueTruncated = Array.from(new Set(truncatedFiles));
+  const uniqueOmitted = Array.from(new Set(omittedFiles.filter((f) => !uniqueTruncated.includes(f))));
+
+  const notes: string[] = [];
+  if (uniqueTruncated.length > 0) {
+    notes.push(`truncated: ${uniqueTruncated.join(", ")}`);
+  }
+  if (uniqueOmitted.length > 0) {
+    notes.push(`omitted: ${uniqueOmitted.join(", ")}`);
+  }
+
+  const suffix = notes.length > 0 ? `; ${notes.join("; ")} — re-read with startLine/endLine` : "";
+  return `${joined.slice(0, maxChars)}\n\n...[truncated ${joined.length - maxChars} chars${suffix}]`;
+}
+
 export function compressCommandOutput(
   text: string,
   maxChars: number,
