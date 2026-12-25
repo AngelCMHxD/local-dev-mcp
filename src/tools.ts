@@ -852,8 +852,8 @@ export function createMcpServer(
         description: "Run a workspace command (mode: review/auto/turbo/full).",
         inputSchema: z.object({
           workspace: workspaceField,
-          command: z.string().describe("Executable (or shell command in turbo/full)"),
-          args: z.array(z.string()).default([]).describe("Arguments"),
+          command: z.string().describe("Executable (or shell command in turbo/full when args is empty)"),
+          args: z.array(z.string()).default([]).describe("Arguments (passed directly without shell parsing)"),
           cwd: z.string().default(".").describe("Working directory"),
           timeoutMs: z
             .number()
@@ -886,9 +886,9 @@ export function createMcpServer(
         }
 
         try {
-          const useShell = policy.mode === "turbo" || policy.mode === "full";
+          const useShell = (policy.mode === "turbo" || policy.mode === "full") && args.length === 0;
           const { stdout, stderr } = useShell
-            ? await execAsync(displayCmd, {
+            ? await execAsync(command, {
                 cwd: safeCwd,
                 timeout: effectiveTimeout,
                 maxBuffer: 512 * 1024,
@@ -1016,7 +1016,7 @@ export function createMcpServer(
             }
           }
 
-          const useShell = policy.mode === "turbo" || policy.mode === "full";
+          const useShell = (policy.mode === "turbo" || policy.mode === "full") && args.length === 0;
           const info = processManager.start(command, args, safeCwd, safeEnv, useShell);
           logActivity(cfg, "process", `start ${info.id} ${formatCommandForLog(displayCmd, 60)}`, t0, `pid ${info.pid ?? "?"}`);
           return {
