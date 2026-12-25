@@ -38,6 +38,7 @@ import {
   collapseRepeatedLines,
   compileIncludeFilter,
   compressCommandOutput,
+  formatBatchReadOutput,
   GitignoreMatcher,
   truncateText,
 } from "../src/optimize.ts";
@@ -50,8 +51,8 @@ import { cyclePermissionMode } from "../src/tui.ts";
 import { loadBuiltInPresets } from "../src/presets.ts";
 import type { CommandPreset, PermissionMode, RuntimeConfig } from "../src/types.ts";
 
-async function createTestClient(cfg: RuntimeConfig) {
-  const server = createMcpServer(cfg, async () => true);
+async function createTestClient(cfg: RuntimeConfig, processManager?: ProcessManager) {
+  const server = createMcpServer(cfg, async () => true, processManager);
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   let nextId = 1;
   const pending = new Map<number, { resolve: (val: any) => void; reject: (err: Error) => void }>();
@@ -427,6 +428,26 @@ describe("token & efficiency helpers", () => {
     expect(plain).not.toContain("extracted ");
   });
 
+  test("formatBatchReadOutput preserves full text under cap and lists truncated/omitted files when capped", () => {
+    const entries = [
+      { filePath: "a.ts", text: "[a.ts · lines 1-2 of 2]\n1: aaa\n2: bbb" },
+      { filePath: "b.ts", text: "[b.ts · lines 1-2 of 2]\n1: " + "x".repeat(80) },
+      { filePath: "c.ts", text: "[c.ts · lines 1-1 of 1]\n1: ccc" },
+      { filePath: "c.ts", text: "[c.ts · lines 2-2 of 2]\n2: c2" },
+      { filePath: "d.ts", text: "[d.ts · lines 1-1 of 1]\n1: ddd" },
+    ];
+
+    expect(formatBatchReadOutput(entries, 1000)).toBe(entries.map((e) => e.text).join("\n\n"));
+
+    // Cap inside b.ts so a.ts is complete, b.ts is truncated, and c.ts / d.ts are omitted (deduplicated)
+    const cut = entries[0]!.text.length + 2 + 25;
+    const capped = formatBatchReadOutput(entries, cut);
+    expect(capped).toContain("[a.ts · lines 1-2 of 2]");
+    expect(capped).toContain("truncated: b.ts");
+    expect(capped).toContain("omitted: c.ts, d.ts");
+    expect(capped).toContain("re-read with startLine/endLine");
+  });
+
   test("GitignoreMatcher handles globs, directories, and negation", () => {
     const matcher = GitignoreMatcher.fromContent("*.log\ncache/\n!important.log\n/root-only.txt\n");
     expect(matcher.isIgnored("debug.log", false)).toBe(true);
@@ -701,6 +722,91 @@ describe("MCP tools optimizations", () => {
     const occurrences = text.split("BOOM_UNIQUE_ERR").length - 1;
     expect(occurrences).toBe(1);
     await client.close();
+  });
+
+  test("read_file batch reports truncated and omitted files when exceeding maxOutputChars", async () => {
+    const client = await createTestClient(makeRuntimeCfg({ maxOutputChars: 140, maxReadLines: 50 }));
+    const res = await client.callTool("read_file", {
+      files: [
+        { filePath: "src/alpha.ts" },
+        { filePath: "src/long.txt" },
+        { filePath: "src/nested/beta.md" },
+      ],
+    });
+    const text = res.content[0].text as string;
+    expect(text).toContain("[src/alpha.ts");
+    expect(text).toContain("...[truncated ");
+    expect(text).toContain("omitted: src/nested/beta.md");
+    await client.close();
+  });
+
+  test("read_process_output compresses logs while preserving tail and diagnostics, and list_processes enforces maxOutputChars", async () => {
+    const logScriptPath = path.join(tmpDir, "emit-logs.js");
+    await fs.writeFile(
+      logScriptPath,
+      [
+        "for (let i = 1; i <= 80; i++) {",
+        "  if (i === 35) console.log('TypeError: background_server_boom');",
+        "  else console.log('server log line ' + String(i).padStart(3, '0') + ' payload_padding_text');",
+        "}",
+      ].join("\n")
+    );
+
+    const pm = new ProcessManager();
+    const client = await createTestClient(makeRuntimeCfg({ maxOutputChars: 900, compactOutput: true }), pm);
+    try {
+      const started = await client.callTool("start_process", {
+        command: "bun",
+        args: ["emit-logs.js"],
+      });
+      const match = /Started ([^\s(]+)/.exec(started.content[0].text as string);
+      expect(match).toBeTruthy();
+      const procId = match![1]!;
+
+      await new Promise((r) => setTimeout(r, 400));
+
+      const outRes = await client.callTool("read_process_output", {
+        processId: procId,
+        tailLines: 200,
+      });
+      const outText = outRes.content[0].text as string;
+      expect(outText).toContain(`[${procId} · `);
+      expect(outText).toContain("server log line 001");
+      expect(outText).toContain("server log line 080");
+      expect(outText).toContain("TypeError: background_server_boom");
+      expect(outText).toContain("extracted 1 diagnostic line(s):");
+
+      // Re-read with compactOutput=false to verify --no-compact reversibility
+      const plainClient = await createTestClient(makeRuntimeCfg({ maxOutputChars: 900, compactOutput: false }), pm);
+      try {
+        const plainRes = await plainClient.callTool("read_process_output", {
+          processId: procId,
+          tailLines: 200,
+        });
+        const plainText = plainRes.content[0].text as string;
+        expect(plainText).toContain("server log line 001");
+        expect(plainText).toContain("server log line 080");
+        expect(plainText).not.toContain("extracted ");
+      } finally {
+        await plainClient.close();
+      }
+    } finally {
+      pm.stopAll();
+      await client.close();
+    }
+
+    // Verify list_processes respects maxOutputChars
+    const pm2 = new ProcessManager();
+    const client2 = await createTestClient(makeRuntimeCfg({ maxOutputChars: 60 }), pm2);
+    try {
+      await client2.callTool("start_process", { command: "bun", args: ["emit-logs.js"] });
+      await client2.callTool("start_process", { command: "bun", args: ["emit-logs.js"] });
+      const listed = await client2.callTool("list_processes", {});
+      expect(listed.content[0].text as string).toContain("...[truncated ");
+    } finally {
+      pm2.stopAll();
+      await client2.close();
+    }
   });
 });
 
