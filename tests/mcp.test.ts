@@ -888,45 +888,60 @@ describe("MCP tools optimizations", () => {
     }
   });
 
-  test("delete_file and move_file refuse directories and overwriting existing files", async () => {
-    const client = await createTestClient(makeRuntimeCfg({ mode: "turbo" }));
-    await fs.writeFile(path.join(tmpDir, "move-src.txt"), "source content");
-    await fs.writeFile(path.join(tmpDir, "move-existing.txt"), "do not clobber");
+  test("delete_file moves files to recoverable trash and move_file refuses directories and overwriting", async () => {
+    const trashRoot = await fs.mkdtemp(path.join(os.tmpdir(), "mcp-trash-test-"));
+    const client = await createTestClient(makeRuntimeCfg({ mode: "turbo", trashDir: trashRoot }));
+    try {
+      await fs.writeFile(path.join(tmpDir, "move-src.txt"), "source content");
+      await fs.writeFile(path.join(tmpDir, "move-existing.txt"), "do not clobber");
 
-    // delete_file refuses directories
-    const delDir = await client.callTool("delete_file", { filePath: "src" });
-    expect(delDir.isError).toBe(true);
-    expect(delDir.content[0].text).toContain("not a regular file");
+      // delete_file refuses directories
+      const delDir = await client.callTool("delete_file", { filePath: "src" });
+      expect(delDir.isError).toBe(true);
+      expect(delDir.content[0].text).toContain("not a regular file");
 
-    // move_file refuses directories
-    const moveDir = await client.callTool("move_file", { fromPath: "src", toPath: "src-moved" });
-    expect(moveDir.isError).toBe(true);
-    expect(moveDir.content[0].text).toContain("not a regular file");
+      // move_file refuses directories
+      const moveDir = await client.callTool("move_file", { fromPath: "src", toPath: "src-moved" });
+      expect(moveDir.isError).toBe(true);
+      expect(moveDir.content[0].text).toContain("not a regular file");
 
-    // move_file refuses silently overwriting an existing file
-    const clobber = await client.callTool("move_file", {
-      fromPath: "move-src.txt",
-      toPath: "move-existing.txt",
-    });
-    expect(clobber.isError).toBe(true);
-    expect(clobber.content[0].text).toContain("Refusing to overwrite existing path");
-    expect(await fs.readFile(path.join(tmpDir, "move-existing.txt"), "utf8")).toBe("do not clobber");
+      // move_file refuses silently overwriting an existing file
+      const clobber = await client.callTool("move_file", {
+        fromPath: "move-src.txt",
+        toPath: "move-existing.txt",
+      });
+      expect(clobber.isError).toBe(true);
+      expect(clobber.content[0].text).toContain("Refusing to overwrite existing path");
+      expect(await fs.readFile(path.join(tmpDir, "move-existing.txt"), "utf8")).toBe("do not clobber");
 
-    // move_file succeeds to a new non-existent destination
-    const okMove = await client.callTool("move_file", {
-      fromPath: "move-src.txt",
-      toPath: "move-dest.txt",
-    });
-    expect(okMove.isError).toBeUndefined();
-    expect(await fs.readFile(path.join(tmpDir, "move-dest.txt"), "utf8")).toBe("source content");
+      // move_file succeeds to a new non-existent destination
+      const okMove = await client.callTool("move_file", {
+        fromPath: "move-src.txt",
+        toPath: "move-dest.txt",
+      });
+      expect(okMove.isError).toBeUndefined();
+      expect(await fs.readFile(path.join(tmpDir, "move-dest.txt"), "utf8")).toBe("source content");
 
-    // Clean up test files
-    const delDest = await client.callTool("delete_file", { filePath: "move-dest.txt" });
-    expect(delDest.isError).toBeUndefined();
-    const delExisting = await client.callTool("delete_file", { filePath: "move-existing.txt" });
-    expect(delExisting.isError).toBeUndefined();
+      // delete_file moves the file to recoverable trash outside workspace while preserving content
+      const delDest = await client.callTool("delete_file", { filePath: "move-dest.txt" });
+      expect(delDest.isError).toBeUndefined();
+      const delMsg = delDest.content[0].text as string;
+      expect(delMsg).toContain("Moved move-dest.txt to recoverable trash:");
+      const trashedPath = delMsg.split("recoverable trash: ")[1]!.trim();
+      expect(trashedPath.startsWith(trashRoot)).toBe(true);
+      expect(await fs.readFile(trashedPath, "utf8")).toBe("source content");
+      const stillInWorkspace = await fs
+        .stat(path.join(tmpDir, "move-dest.txt"))
+        .then(() => true, () => false);
+      expect(stillInWorkspace).toBe(false);
 
-    await client.close();
+      // Clean up remaining test file
+      const delExisting = await client.callTool("delete_file", { filePath: "move-existing.txt" });
+      expect(delExisting.isError).toBeUndefined();
+    } finally {
+      await client.close();
+      await fs.rm(trashRoot, { recursive: true, force: true });
+    }
   });
 });
 

@@ -12,6 +12,7 @@ import {
   isCommandInPresets,
   isReadOnlyGit,
   isSensitiveEnvFile,
+  moveFileToTrash,
   resolveExistingPath,
   resolveWritablePath,
 } from "./jail.ts";
@@ -715,13 +716,14 @@ export function createMcpServer(
     );
   }
 
-  // 7. delete_file
+  // 7. delete_file (recoverable soft-delete to ~/.local-dev-mcp/trash)
   if (isToolEnabled("delete_file")) {
     server.registerTool(
       "delete_file",
       {
         title: "Delete file",
-        description: "Delete a single file.",
+        description:
+          "Move a single file to recoverable trash (~/.local-dev-mcp/trash) instead of permanently deleting it.",
         inputSchema: z.object({
           workspace: workspaceField,
           filePath: z.string(),
@@ -736,9 +738,11 @@ export function createMcpServer(
           throw new Error("Refusing to delete: target is not a regular file.");
         }
         await requireWriteApproval("delete_file", `delete_file ${filePath}`, undefined, workspace);
-        await fs.unlink(target);
-        logActivity(cfg, "delete_file", filePath, t0);
-        return { content: [{ type: "text", text: `Deleted ${filePath}` }] };
+        const wsName = workspace || cfg.defaultWorkspace;
+        const wsRoot = getWorkspaceRoot(cfg, workspace);
+        const trashDest = await moveFileToTrash(target, wsRoot, wsName, cfg.trashDir);
+        logActivity(cfg, "delete_file", `${filePath} -> trash`, t0);
+        return { content: [{ type: "text", text: `Moved ${filePath} to recoverable trash: ${trashDest}` }] };
       }
     );
   }
