@@ -25,6 +25,7 @@ import {
   yamlToSavedConfig,
 } from "../src/config.ts";
 import {
+  assertSafeCommand,
   getEffectiveWorkspacePolicy,
   isCommandInPresets,
   isReadOnlyGit,
@@ -715,6 +716,40 @@ describe("MCP tools optimizations", () => {
       .stat(path.join(tmpDir, "should_not_create"))
       .then(() => true, () => false);
     expect(createdFile).toBe(false);
+    await client.close();
+  });
+
+  test("run_command blocks catastrophic and out-of-workspace destructive commands in turbo mode", async () => {
+    const client = await createTestClient(makeRuntimeCfg({ mode: "turbo" }));
+    const blockedCases = [
+      { command: "rm -rf /" },
+      { command: "rmdir /s /q C:\\" },
+      { command: "Remove-Item -Recurse -Force D:\\" },
+      { command: "del /f /s /q C:\\*" },
+      { command: "echo ok && rm -rf ~" },
+      { command: "rm", args: ["-rf", ".."] },
+      { command: "rm", args: ["-rf", "."] },
+      { command: "rm", args: ["-rf", ".git"] },
+      { command: "format C:" },
+      { command: "diskpart" },
+      { command: "dd if=/dev/zero of=/dev/sda" },
+      { command: "cmd", args: ["/c", "rmdir /s /q C:\\Windows"] },
+    ];
+
+    for (const payload of blockedCases) {
+      const res = await client.callTool("run_command", payload);
+      expect(res.isError).toBe(true);
+      expect(res.content[0].text).toMatch(/Blocked dangerous command/i);
+    }
+
+    // Legitimate in-workspace delete and non-destructive commands remain allowed
+    expect(() =>
+      assertSafeCommand("rm", ["-rf", "dist/cache"], tmpDir, tmpDir, "turbo")
+    ).not.toThrow();
+    expect(() =>
+      assertSafeCommand("bun", ["run", "format"], tmpDir, tmpDir, "turbo")
+    ).not.toThrow();
+
     await client.close();
   });
 });

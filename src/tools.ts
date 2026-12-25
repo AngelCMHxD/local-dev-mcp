@@ -6,6 +6,7 @@ import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { computeCompactDiff, formatDiffForTerminal, formatDiffStats } from "./diff.ts";
 import {
+  assertSafeCommand,
   getEffectiveWorkspacePolicy,
   getWorkspaceRoot,
   isCommandInPresets,
@@ -785,10 +786,13 @@ export function createMcpServer(
       async ({ workspace, command, args, cwd, timeoutMs }) => {
         const t0 = Date.now();
         const effectiveTimeout = timeoutMs ?? CMD_TIMEOUT_MS;
+        const workspaceRoot = getWorkspaceRoot(cfg, workspace);
         const safeCwd = await resolveExistingPath(cfg, workspace, cwd);
         const displayCmd = [command, ...args].join(" ");
         const policy = getEffectiveWorkspacePolicy(cfg, workspace);
         const safeEnv = buildSafeEnv(policy.mode, cfg.stripAnsi);
+
+        assertSafeCommand(command, args, safeCwd, workspaceRoot, policy.mode);
 
         if (policy.mode === "review") {
           if (!isReadOnlyGit(command, args)) {
@@ -892,10 +896,13 @@ export function createMcpServer(
       },
       async ({ workspace, command, args, cwd }) => {
         const t0 = Date.now();
+        const workspaceRoot = getWorkspaceRoot(cfg, workspace);
         const safeCwd = await resolveExistingPath(cfg, workspace, cwd);
         const displayCmd = [command, ...args].join(" ");
         const policy = getEffectiveWorkspacePolicy(cfg, workspace);
         const safeEnv = buildSafeEnv(policy.mode, cfg.stripAnsi);
+
+        assertSafeCommand(command, args, safeCwd, workspaceRoot, policy.mode);
 
         if (policy.mode === "review") {
           const ok = await requestApproval(`cmd:${command}`, `start_process: ${displayCmd}`);

@@ -206,3 +206,268 @@ export function isCommandInPresets(
 export function truncate(text: string, maxChars = MAX_OUTPUT_CHARS): string {
   return truncateText(text, maxChars, "tail");
 }
+
+const DISK_DESTRUCTIVE_CMDS = new Set([
+  "diskpart",
+  "fdisk",
+  "sfdisk",
+  "parted",
+  "wipefs",
+  "bcdedit",
+  "shutdown",
+  "reboot",
+  "halt",
+  "poweroff",
+]);
+
+const DELETE_CMDS = new Set([
+  "rm",
+  "rmdir",
+  "rd",
+  "del",
+  "erase",
+  "remove-item",
+  "ri",
+  "unlink",
+  "shred",
+]);
+
+const SHELL_WRAPPERS = new Set(["cmd", "powershell", "pwsh", "sh", "bash", "zsh"]);
+
+const CRITICAL_ENV_RE =
+  /^(~([\\/].*)?|\$\{?HOME\}?|%USERPROFILE%|%HOMEDRIVE%|%SYSTEMDRIVE%|%SYSTEMROOT%|%WINDIR%|%PROGRAMFILES(\(X86\))?%|%APPDATA%|\$env:(USERPROFILE|HOME|SYSTEMROOT|WINDIR|PROGRAMFILES))([\\/].*)?$/i;
+
+const CRITICAL_UNIX_PATHS = new Set([
+  "/",
+  "/home",
+  "/users",
+  "/etc",
+  "/usr",
+  "/var",
+  "/bin",
+  "/sbin",
+  "/lib",
+  "/lib64",
+  "/boot",
+  "/root",
+  "/dev",
+  "/proc",
+  "/sys",
+  "/opt",
+]);
+
+const CRITICAL_WIN_PATHS = new Set([
+  "windows",
+  "program files",
+  "program files (x86)",
+  "users",
+  "programdata",
+  "system32",
+]);
+
+function normalizeCmdName(raw: string): string {
+  const unquoted = raw.replace(/^["']|["']$/g, "");
+  const base = path.basename(unquoted.replace(/\\/g, "/")).toLowerCase();
+  return base.replace(/\.(exe|cmd|bat|com|ps1)$/i, "");
+}
+
+function splitShellSegments(input: string): string[][] {
+  const segments: string[][] = [];
+  let currentTokens: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+
+  const pushToken = () => {
+    if (current.length > 0) {
+      currentTokens.push(current);
+      current = "";
+    }
+  };
+  const pushSegment = () => {
+    pushToken();
+    if (currentTokens.length > 0) {
+      segments.push(currentTokens);
+      currentTokens = [];
+    }
+  };
+
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!;
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+
+    if (ch === ";" || ch === "\n" || ch === "\r") {
+      pushSegment();
+      continue;
+    }
+
+    if (ch === "&" || ch === "|") {
+      pushSegment();
+      if (input[i + 1] === ch) i++;
+      continue;
+    }
+
+    if (/\s/.test(ch)) {
+      pushToken();
+      continue;
+    }
+
+    current += ch;
+  }
+  pushSegment();
+  return segments;
+}
+
+function isFlagToken(token: string, cmdName: string): boolean {
+  if (token.startsWith("-")) return true;
+  if (
+    (cmdName === "rmdir" || cmdName === "rd" || cmdName === "del" || cmdName === "erase") &&
+    /^\/[a-zA-Z](?::.*)?$/.test(token)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isCatastrophicPath(rawArg: string): boolean {
+  const cleaned = rawArg.trim().replace(/^["']|["']$/g, "");
+  if (!cleaned) return false;
+
+  // Root paths: /, /*, \, \*, C:, C:\, C:/, C:\*
+  if (/^[\\/]+\*?$/.test(cleaned)) return true;
+  if (/^[a-zA-Z]:[\\/]?(\*)?$/.test(cleaned)) return true;
+
+  // Home / critical OS environment variables
+  if (CRITICAL_ENV_RE.test(cleaned)) return true;
+
+  // Critical Unix top-level directories
+  const unixNorm = cleaned.replace(/\/+$/, "") || "/";
+  if (CRITICAL_UNIX_PATHS.has(unixNorm.toLowerCase())) return true;
+
+  // Critical Windows top-level directories (e.g. C:\Windows, C:\Users, C:\Program Files)
+  const winMatch = cleaned.match(/^[a-zA-Z]:[\\/]([^\\/]+)[\\/]?(\*)?$/);
+  if (winMatch?.[1] && CRITICAL_WIN_PATHS.has(winMatch[1].toLowerCase())) {
+    return true;
+  }
+
+  return false;
+}
+
+function isInsideRootNormalized(targetPath: string, rootPath: string): boolean {
+  const normTarget = process.platform === "win32" ? targetPath.toLowerCase() : targetPath;
+  const normRoot = process.platform === "win32" ? rootPath.toLowerCase() : rootPath;
+  return normTarget === normRoot || normTarget.startsWith(normRoot + path.sep);
+}
+
+function validateSegment(
+  tokens: string[],
+  safeCwd: string,
+  workspaceRoot: string,
+  mode: RuntimeConfig["mode"],
+  depth = 0
+): void {
+  if (tokens.length === 0 || depth > 3) return;
+  const cmdName = normalizeCmdName(tokens[0]!);
+  const cmdArgs = tokens.slice(1);
+
+  // Inspect nested shell invocations like `cmd /c "..."` or `powershell -Command "..."`
+  if (SHELL_WRAPPERS.has(cmdName)) {
+    const flagIdx = cmdArgs.findIndex((a) =>
+      ["/c", "/k", "-c", "-command", "-cmd"].includes(a.toLowerCase())
+    );
+    if (flagIdx !== -1) {
+      const payload = cmdArgs.slice(flagIdx + 1).join(" ");
+      for (const nested of splitShellSegments(payload)) {
+        validateSegment(nested, safeCwd, workspaceRoot, mode, depth + 1);
+      }
+    }
+    return;
+  }
+
+  // Always block disk/partition/system-level destructive executables
+  if (DISK_DESTRUCTIVE_CMDS.has(cmdName) || cmdName.startsWith("mkfs")) {
+    throw new Error(`Blocked dangerous command: "${tokens[0]}" is not allowed.`);
+  }
+
+  if (cmdName === "format" && cmdArgs.some((a) => /^[a-zA-Z]:$/.test(a) || /^\/fs:/i.test(a))) {
+    throw new Error(`Blocked dangerous command: formatting drives is not allowed.`);
+  }
+
+  if (cmdName === "dd" && cmdArgs.some((a) => /^of=(\/dev\/|\\\\\.\\)/i.test(a))) {
+    throw new Error(`Blocked dangerous command: raw device writes with dd are not allowed.`);
+  }
+
+  if (cmdName === "cipher" && cmdArgs.some((a) => /^\/w/i.test(a))) {
+    throw new Error(`Blocked dangerous command: disk wiping with cipher /w is not allowed.`);
+  }
+
+  // Guard recursive permission/ownership changes on catastrophic roots
+  if (["chmod", "chown", "icacls", "takeown"].includes(cmdName)) {
+    for (const arg of cmdArgs) {
+      if (!arg.startsWith("-") && isCatastrophicPath(arg)) {
+        throw new Error(`Blocked dangerous command: refusing to modify permissions on "${arg}".`);
+      }
+    }
+  }
+
+  // Guard delete commands
+  if (DELETE_CMDS.has(cmdName)) {
+    const pathArgs = cmdArgs.filter((a) => !isFlagToken(a, cmdName));
+    for (const rawArg of pathArgs) {
+      if (isCatastrophicPath(rawArg)) {
+        throw new Error(`Blocked dangerous command: refusing to delete critical path "${rawArg}".`);
+      }
+
+      if (mode !== "full") {
+        // Strip trailing wildcards when resolving the parent/target path
+        const withoutGlob = rawArg.replace(/[\\/]\*+$/, "") || rawArg;
+        const resolved = path.resolve(safeCwd, withoutGlob);
+        if (!isInsideRootNormalized(resolved, workspaceRoot)) {
+          throw new Error(
+            `Blocked dangerous command: delete target "${rawArg}" escapes workspace root.`
+          );
+        }
+
+        const normResolved = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+        const normRoot =
+          process.platform === "win32" ? workspaceRoot.toLowerCase() : workspaceRoot;
+        if (normResolved === normRoot) {
+          throw new Error(
+            `Blocked dangerous command: refusing to delete workspace root ("${rawArg}").`
+          );
+        }
+
+        const relSegments = path.relative(workspaceRoot, resolved).split(path.sep);
+        if (relSegments.includes(".git")) {
+          throw new Error(
+            `Blocked dangerous command: refusing to delete inside .git ("${rawArg}").`
+          );
+        }
+      }
+    }
+  }
+}
+
+export function assertSafeCommand(
+  command: string,
+  args: string[],
+  safeCwd: string,
+  workspaceRoot: string,
+  mode: RuntimeConfig["mode"]
+): void {
+  const segments = args.length > 0 ? [[command, ...args]] : splitShellSegments(command);
+  for (const segment of segments) {
+    validateSegment(segment, safeCwd, workspaceRoot, mode);
+  }
+}
