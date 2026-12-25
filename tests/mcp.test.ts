@@ -211,6 +211,43 @@ describe("folder jail", () => {
     const writable = await resolveWritablePath(makeCfg("full"), "main", ".env");
     expect(writable).toBe(path.join(workspaceDir, ".env"));
   });
+
+  test("enforces per-workspace mode overrides, case-insensitive .git, trailing dots, ADS, and root write protection", async () => {
+    const overriddenCfg = {
+      workspaces: new Map([["main", workspaceDir]]),
+      defaultWorkspace: "main",
+      mode: "full" as PermissionMode,
+      workspaceOverrides: { main: { mode: "review" as PermissionMode } },
+    };
+    await expect(resolveExistingPath(overriddenCfg, "main", "../outside/secret.txt")).rejects.toThrow(
+      "escapes workspace root"
+    );
+    await expect(resolveExistingPath(overriddenCfg, "main", ".env")).rejects.toThrow(
+      "reading .env files is blocked"
+    );
+    await expect(resolveWritablePath(overriddenCfg, "main", ".git/config")).rejects.toThrow(".git is blocked");
+
+    // Case-insensitive & trailing dot/space protection
+    await expect(resolveWritablePath(makeCfg(), "main", ".GIT/hooks/pre-commit")).rejects.toThrow(
+      ".git is blocked"
+    );
+    await expect(resolveWritablePath(makeCfg(), "main", ".git./config")).rejects.toThrow(".git is blocked");
+    await expect(resolveWritablePath(makeCfg(), "main", ".env.")).rejects.toThrow(".env files is blocked");
+    await expect(resolveWritablePath(makeCfg(), "main", ".mcp-tokens.json.")).rejects.toThrow(
+      ".mcp-tokens.json is blocked"
+    );
+
+    // NTFS alternate data stream protection
+    await expect(resolveExistingPath(makeCfg(), "main", ".env::$DATA")).rejects.toThrow(
+      "alternate data streams"
+    );
+    await expect(resolveWritablePath(makeCfg(), "main", ".mcp-tokens.json::$DATA")).rejects.toThrow(
+      "alternate data streams"
+    );
+
+    // Refuses modifying workspace root itself
+    await expect(resolveWritablePath(makeCfg(), "main", ".")).rejects.toThrow("workspace root directly");
+  });
 });
 
 describe("command presets", () => {
@@ -237,6 +274,16 @@ describe("command presets", () => {
 
     expect(isCommandInPresets(presets, "git", ["diff", "--output=pwn.txt"])).toBe(false);
     expect(isCommandInPresets(presets, "git", ["diff", "--ext-diff"])).toBe(false);
+    expect(isReadOnlyGit("git", ["-C", "../other", "status"])).toBe(false);
+    expect(isReadOnlyGit("git", ["--git-dir=../other", "status"])).toBe(false);
+    expect(isReadOnlyGit("git", ["--work-tree=../other", "status"])).toBe(false);
+    expect(isReadOnlyGit("git", ["status", "-ccore.pager=sh"])).toBe(false);
+
+    // Shell syntax-check preset blocks flags that re-enable execution (e.g. bash -n +n -c)
+    const shellPresets = new Set<CommandPreset>(["shell"]);
+    expect(isCommandInPresets(shellPresets, "bash", ["-n", "scripts/check.sh"])).toBe(true);
+    expect(isCommandInPresets(shellPresets, "bash", ["-n", "+n", "-c", "rm -rf /"])).toBe(false);
+    expect(isCommandInPresets(shellPresets, "sh", ["-n", "-c", "echo pwn"])).toBe(false);
   });
 
   test("respects preset allowlists", () => {
@@ -759,6 +806,125 @@ describe("MCP tools optimizations", () => {
     expect(() =>
       assertSafeCommand("bun", ["run", "format"], tmpDir, tmpDir, "turbo")
     ).not.toThrow();
+    expect(() =>
+      assertSafeCommand("git", ["clean", "-n"], tmpDir, tmpDir, "turbo")
+    ).not.toThrow();
+    expect(() =>
+      assertSafeCommand("echo ok > dist/out.log", [], tmpDir, tmpDir, "turbo")
+    ).not.toThrow();
+    expect(() =>
+      assertSafeCommand("echo ok > /dev/null", [], tmpDir, tmpDir, "turbo")
+    ).not.toThrow();
+
+    await client.close();
+  });
+
+  test("assertSafeCommand blocks shell bypasses, cd escapes, redirects, destructive git, and wrappers", () => {
+    const bypassCases: Array<[string, string[]]> = [
+      // Top-level wildcard wipes
+      ["rm -rf *", []],
+      ["del /f /q *.*", []],
+      ["rm -rf .*", []],
+      // Directory change tracking across chained segments
+      ["cd .. && rm -rf app", []],
+      ["pushd .. && rm -rf app", []],
+      ["cd ~ && rm -rf something", []],
+      // Shell redirections
+      ["echo pwn > ../outside.txt", []],
+      ["echo pwn > .git/config", []],
+      ["echo SECRET=1 > .env", []],
+      ["echo x > .mcp-tokens.json", []],
+      // Subshells and command substitution
+      ["(rm -rf ..)", []],
+      ["echo $(rm -rf ..)", []],
+      ["echo `rm -rf /`", []],
+      // Env prefix and wrapper commands
+      ["FOO=1 rm -rf /", []],
+      ["env rm -rf ..", []],
+      ["sudo rm -rf /", []],
+      ["timeout 10 rm -rf ..", []],
+      // Shell wrapper flags, glued /c, PowerShell encoded commands, excessive nesting
+      ['bash -lc "rm -rf /"', []],
+      ['cmd /c"rmdir /s /q C:\\"', []],
+      ["powershell", ["-EncodedCommand", "ZQBjAGgAbwA="]],
+      ['cmd /c "cmd /c \\"cmd /c \\\\\\"cmd /c echo hi\\\\\\"\\""', []],
+      // Caret-escaped cmd built-in and attached PowerShell path flags
+      ["r^m^d^i^r /s /q C:\\", []],
+      ["Remove-Item", ["-Path:C:\\Windows", "-Recurse", "-Force"]],
+      ["Remove-Item", ["-LiteralPath=..", "-Recurse"]],
+      // Case-insensitive .GIT and sensitive file deletion
+      ["rm", ["-rf", ".GIT"]],
+      ["rm", [".env"]],
+      ["rm", [".mcp-tokens.json"]],
+      // Destructive git operations
+      ["git", ["clean", "-fdx"]],
+      ["git", ["clean", "-f"]],
+      ["git", ["reset", "--hard"]],
+      ["git", ["push", "--force"]],
+      ["git", ["push", "-f", "origin", "main"]],
+      ["git", ["-C", "..", "status"]],
+      // find -delete / -exec rm and xargs rm
+      ["find", [".", "-delete"]],
+      ["find", ["..", "-delete"]],
+      ["find", [".", "-exec", "rm", "-rf", "{}", "+"]],
+      ["echo foo | xargs rm -rf", []],
+      // robocopy /MIR, /PURGE and rsync --delete
+      ["robocopy", ["empty", "target", "/MIR"]],
+      ["robocopy", ["empty", "target", "/PURGE"]],
+      ["rsync", ["-a", "--delete", "a/", "b/"]],
+      // mv escaping workspace or targeting .git / .env
+      ["mv", ["src/alpha.ts", "../outside.ts"]],
+      ["mv", [".git", "backup"]],
+      ["mv", [".env", "leak.txt"]],
+      // Inline scripting destructive deletes
+      ["bun", ["-e", "require('fs').rmSync('..', { recursive: true, force: true })"]],
+      ["python", ["-c", "import shutil; shutil.rmtree('..')"]],
+    ];
+
+    for (const [cmd, args] of bypassCases) {
+      expect(() => assertSafeCommand(cmd, args, tmpDir, tmpDir, "turbo")).toThrow(
+        /Blocked dangerous command/i
+      );
+    }
+  });
+
+  test("delete_file and move_file refuse directories and overwriting existing files", async () => {
+    const client = await createTestClient(makeRuntimeCfg({ mode: "turbo" }));
+    await fs.writeFile(path.join(tmpDir, "move-src.txt"), "source content");
+    await fs.writeFile(path.join(tmpDir, "move-existing.txt"), "do not clobber");
+
+    // delete_file refuses directories
+    const delDir = await client.callTool("delete_file", { filePath: "src" });
+    expect(delDir.isError).toBe(true);
+    expect(delDir.content[0].text).toContain("not a regular file");
+
+    // move_file refuses directories
+    const moveDir = await client.callTool("move_file", { fromPath: "src", toPath: "src-moved" });
+    expect(moveDir.isError).toBe(true);
+    expect(moveDir.content[0].text).toContain("not a regular file");
+
+    // move_file refuses silently overwriting an existing file
+    const clobber = await client.callTool("move_file", {
+      fromPath: "move-src.txt",
+      toPath: "move-existing.txt",
+    });
+    expect(clobber.isError).toBe(true);
+    expect(clobber.content[0].text).toContain("Refusing to overwrite existing path");
+    expect(await fs.readFile(path.join(tmpDir, "move-existing.txt"), "utf8")).toBe("do not clobber");
+
+    // move_file succeeds to a new non-existent destination
+    const okMove = await client.callTool("move_file", {
+      fromPath: "move-src.txt",
+      toPath: "move-dest.txt",
+    });
+    expect(okMove.isError).toBeUndefined();
+    expect(await fs.readFile(path.join(tmpDir, "move-dest.txt"), "utf8")).toBe("source content");
+
+    // Clean up test files
+    const delDest = await client.callTool("delete_file", { filePath: "move-dest.txt" });
+    expect(delDest.isError).toBeUndefined();
+    const delExisting = await client.callTool("delete_file", { filePath: "move-existing.txt" });
+    expect(delExisting.isError).toBeUndefined();
 
     await client.close();
   });

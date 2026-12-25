@@ -18,15 +18,16 @@ Follow this workflow whenever modifying or inspecting local codebases through th
 ## 2. Make Surgical Edits
 - **Read before editing:** Always read the target lines of a file before modifying it so your context is exact.
 - **Prefer `edit_file` over `write_file`:** Use `edit_file` with enough surrounding context for a unique `oldText` match. When making multiple edits to the same file, pass them in a single `edits: [...]` array so they apply atomically in one call. Only use `write_file` for brand-new files or intentional full rewrites.
-- **Keep refactors clean:** Use `move_file` for renames/relocations and `delete_file` to remove obsolete files rather than leaving dead code behind.
-- **Respect workspace boundaries:** Unless the server is explicitly in `full` mode, keep all paths relative to the workspace root and never attempt to read/write `.env*` files or write to `.git/`.
+- **Keep refactors clean and safe:** Use `move_file` for renames/relocations (it refuses to overwrite existing files or move directories) and `delete_file` only when explicitly removing obsolete files—never delete files or folders speculatively without clear intent or user confirmation.
+- **Respect workspace boundaries:** Unless the server is explicitly in `full` mode, keep all paths relative to the workspace root and never attempt to read/write `.env*` files, `.mcp-tokens.json`, or write to `.git/`.
 
 ## 3. Verify With `run_command` & Background Processes
 - Before running build/test commands, check `package.json` (or the repo's build config) so you run the project's actual scripts (`bun test`, `bun run typecheck`, `npm test`, etc.).
 - After making code changes, run typechecking and relevant tests via `run_command` to confirm nothing broke. Pass `timeoutMs` (up to `300000`) for slower builds or full test suites instead of retrying timed-out runs.
 - Use `start_process` only for long-running servers/watchers that won't exit on their own. When inspecting logs, pass a small `tailLines` value (e.g. `20`–`50`) to `read_process_output` instead of pulling hundreds of lines, and always call `stop_process` when you're done.
 - If a command fails, inspect the error output, fix the root cause, and re-run verification before reporting completion.
-- If a tool call or command is denied by the user (in `review` mode) or blocked by the allowlist (in `auto` mode), do **not** retry it blindly—state what was blocked and either ask the user to run it manually or propose a safer alternative.
+- Never run destructive shell or git commands (`rm -rf`, `git clean -f`, `git reset --hard`, `git push --force`, `robocopy /MIR`, `rsync --delete`, or shell redirections overwriting sensitive/out-of-workspace files). If a cleanup or reset is genuinely needed, ask the user first.
+- If a tool call or command is denied by the user (in `review` mode), blocked by the allowlist (in `auto` mode), or blocked by safety guards, do **not** retry it blindly or work around the guard—state what was blocked and either ask the user to run it manually or propose a safer alternative.
 
 ## 4. Keep Responses Concise
 - Do not paste entire file contents back into chat when the changes are already written to disk. Don't write diffs or files onto chat unless the user asks for them.
