@@ -949,8 +949,9 @@ describe("MCP tools optimizations", () => {
     await client.close();
   });
 
-  test("delete_file and move_file refuse directories and move_file refuses overwriting existing files", async () => {
-    const client = await createTestClient(makeRuntimeCfg({ mode: "turbo" }));
+  test("delete_file moves files to recoverable trash and move_file refuses directories and overwriting", async () => {
+    const trashRoot = await fs.mkdtemp(path.join(os.tmpdir(), "mcp-trash-test-"));
+    const client = await createTestClient(makeRuntimeCfg({ mode: "turbo", trashDir: trashRoot }));
     try {
       await fs.writeFile(path.join(tmpDir, "move-src.txt"), "source content");
       await fs.writeFile(path.join(tmpDir, "move-existing.txt"), "do not clobber");
@@ -980,10 +981,21 @@ describe("MCP tools optimizations", () => {
 
       const delDest = await client.callTool("delete_file", { filePath: "move-dest.txt" });
       expect(delDest.isError).toBeUndefined();
+      const delMsg = delDest.content[0].text as string;
+      expect(delMsg).toContain("Moved move-dest.txt to recoverable trash:");
+      const trashedPath = delMsg.split("recoverable trash: ")[1]!.trim();
+      expect(trashedPath.startsWith(trashRoot)).toBe(true);
+      expect(await fs.readFile(trashedPath, "utf8")).toBe("source content");
+      const stillInWorkspace = await fs
+        .stat(path.join(tmpDir, "move-dest.txt"))
+        .then(() => true, () => false);
+      expect(stillInWorkspace).toBe(false);
+
       const delExisting = await client.callTool("delete_file", { filePath: "move-existing.txt" });
       expect(delExisting.isError).toBeUndefined();
     } finally {
       await client.close();
+      await fs.rm(trashRoot, { recursive: true, force: true });
     }
   });
 });

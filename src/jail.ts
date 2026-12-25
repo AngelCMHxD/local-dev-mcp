@@ -1,4 +1,6 @@
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { truncateText } from "./optimize.ts";
 import { getBuiltInPresetMap } from "./presets.ts";
@@ -307,4 +309,44 @@ export function isCommandInPresets(
 
 export function truncate(text: string, maxChars = MAX_OUTPUT_CHARS): string {
   return truncateText(text, maxChars, "tail");
+}
+
+export function getDefaultTrashDir(): string {
+  const fromEnv = process.env.MCP_TRASH_DIR?.trim();
+  return fromEnv ? path.resolve(fromEnv) : path.join(os.homedir(), ".local-dev-mcp", "trash");
+}
+
+export async function moveFileToTrash(
+  targetPath: string,
+  workspaceRoot: string,
+  workspaceName: string,
+  trashRoot = getDefaultTrashDir()
+): Promise<string> {
+  const safeWs = workspaceName.replace(/[^a-zA-Z0-9._-]/g, "_") || "workspace";
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  const nonce = crypto.randomBytes(3).toString("hex");
+
+  const rel = path.relative(workspaceRoot, targetPath);
+  const safeRel =
+    !rel || rel.startsWith("..") || path.isAbsolute(rel)
+      ? path.basename(targetPath)
+      : rel;
+
+  const trashDest = path.join(trashRoot, safeWs, `${stamp}-${nonce}`, safeRel);
+  await fs.mkdir(path.dirname(trashDest), { recursive: true, mode: 0o700 });
+
+  try {
+    await fs.rename(targetPath, trashDest);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "EXDEV") {
+      await fs.copyFile(targetPath, trashDest);
+      await fs.unlink(targetPath);
+    } else {
+      throw err;
+    }
+  }
+
+  return trashDest;
 }

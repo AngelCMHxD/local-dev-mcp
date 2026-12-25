@@ -89,6 +89,14 @@ All permission checks are enforced locally by the server (Gemini Web browser pro
 
 > **Note:** Booting in `full` mode headlessly requires explicitly passing `--unsafe` (or `MCP_UNSAFE=1`).
 
+### Safety Guardrails
+
+Even in `auto` and `turbo` modes, the server enforces layered anti-accidental-deletion protections:
+
+- **Recoverable soft-delete (`delete_file`):** Moves deleted files to `~/.local-dev-mcp/trash/<workspace>/<timestamp>-<id>/<relative-path>` (customizable via `MCP_TRASH_DIR`) instead of permanently unlinking them. Storing backups outside the workspace keeps `git status` clean and prevents the model from deleting its own backups in jailed modes.
+- **Safe file moves (`move_file`):** Only operates on regular files and refuses to silently overwrite an existing destination (while still allowing Windows case-only renames).
+- **Strict path jail:** Enforces per-workspace `mode` overrides, blocks symlink escapes (including internal symlinks into `.git`), blocks NTFS alternate data streams (`::$DATA`), normalizes case/trailing dots on Windows, and protects `.git`, `.env*`, `.mcp-tokens.json`, `.mcp-config.json`, and the workspace root itself.
+
 ## Available Tools
 
 | Tool | Description |
@@ -99,8 +107,8 @@ All permission checks are enforced locally by the server (Gemini Web browser pro
 | `read_file` | Read UTF-8 file(s) with line numbers, `startLine`/`endLine` slicing (`endLine: 0` reads to EOF), fairly budgeted batch reading (`files[]`, up to 15), binary rejection, and a configurable default line cap (`--max-read-lines`). |
 | `write_file` | Create a new file or overwrite an existing file. |
 | `edit_file` | Targeted search-and-replace (`oldText` → `newText`) or atomic multi-edit (`edits[]`), with CRLF tolerance and uniqueness checks. |
-| `delete_file` | Delete a single file. |
-| `move_file` | Move or rename a file within a workspace. |
+| `delete_file` | Move a single file to recoverable trash (`~/.local-dev-mcp/trash`) instead of permanently deleting it; refuses directories. |
+| `move_file` | Move or rename a regular file within a workspace; refuses directories and refuses to silently overwrite an existing destination. |
 | `run_command` | Execute a command governed by the active permission mode (supports optional `timeoutMs` up to 5 min), with ANSI/progress cleanup, deduplicated stderr on errors, repeated-line collapsing, and diagnostic-aware head+tail truncation. |
 | `process` | Manage background processes (`action`: `start`, `output`, `stop`, `list`) governed by permission mode, with incremental `onlyNew` log polling, compressed output, and POSIX process-group cleanup. |
 | `read_image` | Read a workspace image (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`) as a base64 MCP image block. |
@@ -172,6 +180,7 @@ Bun automatically loads `.env` files in the project root:
 - `MCP_CLIPBOARD=0` — Disable automatic clipboard copy for the `/mcp` URL and pairing code.
 - `MCP_VERBOSE=1` — Start with verbose terminal logs and diff previews enabled.
 - `MCP_DISABLE_TOOLS` — Comma-separated tool names to omit from registration.
+- `MCP_TRASH_DIR` — Directory where `delete_file` stores recoverable soft-deleted files (default: `~/.local-dev-mcp/trash`).
 - `MCP_CONFIG` — Path to YAML config file (default: `./config.yaml`).
 
 ## Project Structure
