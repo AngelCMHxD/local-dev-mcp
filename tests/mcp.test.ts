@@ -41,7 +41,7 @@ import {
   GitignoreMatcher,
   truncateText,
 } from "../src/optimize.ts";
-import { createMcpServer } from "../src/tools.ts";
+import { createMcpServer, formatBatchReadDetail } from "../src/tools.ts";
 import { computeCompactDiff, formatDiffForTerminal, formatDiffStats } from "../src/diff.ts";
 import { isRipgrepAvailable, searchWithRipgrep } from "../src/ripgrep.ts";
 import { extractCloudflaredUrl, parseTunnelProvider } from "../src/tunnel.ts";
@@ -629,6 +629,49 @@ describe("MCP tools optimizations", () => {
     expect(missingArgs.isError).toBe(true);
     expect(missingArgs.content[0].text).toContain("Provide either filePath or a non-empty files array.");
     await client.close();
+  });
+
+  test("formatBatchReadDetail lists filenames comma-separated and truncates large batches", () => {
+    expect(
+      formatBatchReadDetail([{ filePath: "src/a.ts" }, { filePath: "src/b.ts" }, { filePath: "src/c.ts" }])
+    ).toBe("src/a.ts, src/b.ts, src/c.ts");
+
+    // Deduplicates multiple slices of the same file
+    expect(
+      formatBatchReadDetail([
+        { filePath: "src/tools.ts" },
+        { filePath: "src/tools.ts" },
+        { filePath: "src/jail.ts" },
+      ])
+    ).toBe("src/tools.ts, src/jail.ts");
+
+    // Exactly at default cap (8) shows all without overflow suffix
+    const eight = Array.from({ length: 8 }, (_, i) => ({ filePath: `f${i + 1}.ts` }));
+    expect(formatBatchReadDetail(eight)).toBe("f1.ts, f2.ts, f3.ts, f4.ts, f5.ts, f6.ts, f7.ts, f8.ts");
+
+    // Exceeding default cap shows first 8 + remaining count and total
+    const ten = Array.from({ length: 10 }, (_, i) => ({ filePath: `f${i + 1}.ts` }));
+    expect(formatBatchReadDetail(ten)).toBe(
+      "f1.ts, f2.ts, f3.ts, f4.ts, f5.ts, f6.ts, f7.ts, f8.ts, +2 more (10 files)"
+    );
+  });
+
+  test("read_file batch activity log includes filenames", async () => {
+    const logged: string[] = [];
+    const origLog = console.log;
+    console.log = (...args: unknown[]) => {
+      logged.push(args.map(String).join(" "));
+    };
+    try {
+      const client = await createTestClient(makeRuntimeCfg({ activityLog: true }));
+      await client.callTool("read_file", {
+        files: [{ filePath: "src/alpha.ts" }, { filePath: "src/long.txt" }],
+      });
+      await client.close();
+    } finally {
+      console.log = origLog;
+    }
+    expect(logged.some((line) => line.includes("read_file") && line.includes("src/alpha.ts, src/long.txt"))).toBe(true);
   });
 
   test("edit_file supports atomic multi-edits, CRLF preservation, and literal $& replacement", async () => {
