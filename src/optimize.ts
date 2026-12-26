@@ -27,6 +27,12 @@ export function cleanCommandOutput(text: string, stripAnsi: boolean): string {
 const DIAGNOSTIC_LINE_RE =
   /(?:^|[\s:(\[])(?:error|err!|fatal|panic|fail(?:ed)?|exception|traceback|assertionerror|typeerror|referenceerror|syntaxerror|uncaught)\b|\bTS\d{4,5}:|\bE[A-Z]{3,}\b:|^\s*(?:\(fail\)|FAIL\b|✗|×|✖)\s/i;
 const ZERO_ERROR_SUMMARY_RE = /\b0\s+(?:errors?|fail(?:ed|ures?)?)\b/i;
+const TEMPLATE_WARNING_LINE_RE =
+  /^\s*(?:\[(?:warn(?:ing)?|notice|deprecated|hint)\]|(?:npm|yarn|pnpm|bun|pip|cargo|git)\s+warn(?:ing)?\b|(?:[A-Za-z]*Warning|warn(?:ing)?|notice|hint|caution|deprecated)\s*[:\-])/i;
+const UPPERCASE_WARN_PREFIX_RE = /^\s*WARN(?:ING)?\s+/;
+const PREFIX_BOUNDARY_RE = /[\s'"`(\[{=]/;
+const SUFFIX_BOUNDARY_RE = /[\s'"`)\]},;]/;
+const QUOTE_CHARS = new Set(["'", '"', "`"]);
 
 export function collapseRepeatedLines(text: string): string {
   if (!text.includes("\n")) return text;
@@ -52,6 +58,159 @@ export function collapseRepeatedLines(text: string): string {
     }
     for (let k = i; k < j; k++) out.push(lines[k]!);
     i = j;
+  }
+
+  return out.join("\n");
+}
+
+function isTemplateCollapsibleWarning(line: string): boolean {
+  const trimmed = line.trim();
+  if (trimmed.length < 28) return false;
+  if (DIAGNOSTIC_LINE_RE.test(trimmed) && !ZERO_ERROR_SUMMARY_RE.test(trimmed)) return false;
+  return TEMPLATE_WARNING_LINE_RE.test(line) || UPPERCASE_WARN_PREFIX_RE.test(line);
+}
+
+function deriveLineTemplate(a: string, b: string): { prefix: string; suffix: string } | null {
+  if (a === b) return null;
+
+  const maxPrefix = Math.min(a.length, b.length);
+  let p = 0;
+  while (p < maxPrefix && a[p] === b[p]) p++;
+
+  // Snap prefix back to a token/delimiter boundary so shared path segments (e.g. "src/")
+  // stay inside the variable slot instead of splitting a run across directories.
+  let snappedP = p;
+  while (snappedP > 0 && !PREFIX_BOUNDARY_RE.test(a[snappedP - 1]!)) {
+    snappedP--;
+  }
+  const prefix = a.slice(0, snappedP);
+  if (prefix.length < 10) return null;
+
+  const maxSuffix = Math.min(a.length - snappedP, b.length - snappedP);
+  let s = 0;
+  while (s < maxSuffix && a[a.length - 1 - s] === b[b.length - 1 - s]) s++;
+
+  // Snap suffix forward to a token/delimiter boundary so shared extensions (e.g. ".ts")
+  // stay inside the variable slot.
+  let snappedS = s;
+  while (snappedS > 0 && !SUFFIX_BOUNDARY_RE.test(a[a.length - snappedS]!)) {
+    snappedS--;
+  }
+  const suffix = snappedS > 0 ? a.slice(a.length - snappedS) : "";
+
+  const fixedLen = prefix.length + suffix.length;
+  if (fixedLen < 24) return null;
+  if (suffix.length === 0 && prefix.length < 24) return null;
+
+  return { prefix, suffix };
+}
+
+function extractTemplateVar(line: string, prefix: string, suffix: string): string | null {
+  if (!line.startsWith(prefix)) return null;
+  if (suffix.length > 0 && !line.endsWith(suffix)) return null;
+  if (line.length <= prefix.length + suffix.length) return null;
+
+  const variable = line.slice(prefix.length, line.length - suffix.length);
+  if (!variable || variable.length > 120) return null;
+  if (variable.length > prefix.length + suffix.length) return null;
+
+  const whitespaceRuns = variable.match(/\s+/g);
+  if (whitespaceRuns && whitespaceRuns.length > 2) return null;
+  return variable;
+}
+
+/**
+ * Conservatively collapses consecutive runs of repetitive warning/notice lines
+ * that share a long fixed prefix+suffix template and differ only by a compact
+ * token or file path (e.g. Git CRLF warnings or repeated deprecation notices).
+ * Never collapses diagnostic/error lines or general stdout data.
+ */
+export function collapseTemplatedLines(text: string, minRun = 4, maxSamples = 3): string {
+  if (!text.includes("\n")) return text;
+  const lines = text.split("\n");
+  const out: string[] = [];
+
+  let i = 0;
+  while (i < lines.length) {
+    const first = lines[i]!;
+    if (!isTemplateCollapsibleWarning(first)) {
+      out.push(first);
+      i++;
+      continue;
+    }
+
+    // Find the first differing eligible line in this consecutive block to derive a template
+    let diffIdx = i + 1;
+    while (diffIdx < lines.length && lines[diffIdx] === first) {
+      diffIdx++;
+    }
+    const second = diffIdx < lines.length ? lines[diffIdx]! : "";
+    const tpl =
+      diffIdx < lines.length && isTemplateCollapsibleWarning(second)
+        ? deriveLineTemplate(first, second)
+        : null;
+
+    if (!tpl) {
+      out.push(first);
+      i++;
+      continue;
+    }
+
+    const values: string[] = [];
+    let j = i;
+    while (j < lines.length) {
+      const candidate = lines[j]!;
+      if (!isTemplateCollapsibleWarning(candidate)) break;
+      const v = extractTemplateVar(candidate, tpl.prefix, tpl.suffix);
+      if (v === null) break;
+      values.push(v);
+      j++;
+    }
+
+    const runLen = j - i;
+    if (runLen >= minRun) {
+      let displayPrefix = tpl.prefix;
+      let displaySuffix = tpl.suffix;
+      let quote = "";
+      if (
+        displayPrefix.length > 0 &&
+        displaySuffix.length > 0 &&
+        QUOTE_CHARS.has(displayPrefix[displayPrefix.length - 1]!) &&
+        displaySuffix[0] === displayPrefix[displayPrefix.length - 1]
+      ) {
+        quote = displayPrefix[displayPrefix.length - 1]!;
+        displayPrefix = displayPrefix.slice(0, -1);
+        displaySuffix = displaySuffix.slice(1);
+      }
+
+      const samples: string[] = [];
+      const seen = new Set<string>();
+      for (const v of values) {
+        if (seen.has(v)) continue;
+        seen.add(v);
+        samples.push(quote ? `${quote}${v}${quote}` : v);
+        if (samples.length >= maxSamples) break;
+      }
+
+      const remaining = runLen - samples.length;
+      const summary =
+        remaining > 0
+          ? `[${runLen} items: ${samples.join(", ")}, +${remaining} more]`
+          : `[${runLen} items: ${samples.join(", ")}]`;
+      const collapsedLine = `${displayPrefix}${summary}${displaySuffix}`;
+
+      let originalChars = runLen - 1; // newline chars between lines
+      for (let k = i; k < j; k++) originalChars += lines[k]!.length;
+
+      if (collapsedLine.length < originalChars) {
+        out.push(collapsedLine);
+        i = j;
+        continue;
+      }
+    }
+
+    out.push(first);
+    i++;
   }
 
   return out.join("\n");
@@ -103,7 +262,7 @@ export function compressCommandOutput(
 ): string {
   if (!compactOutput) return truncateText(text, maxChars, "middle");
 
-  const collapsed = collapseRepeatedLines(text);
+  const collapsed = collapseTemplatedLines(collapseRepeatedLines(text));
   if (maxChars <= 0 || collapsed.length <= maxChars) return collapsed;
 
   const headBudget = Math.max(1, Math.floor(maxChars * 0.2));
