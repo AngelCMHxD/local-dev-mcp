@@ -152,7 +152,7 @@ export class AuthStore {
     return token;
   }
 
-  consumeCsrfToken(
+  validateCsrfToken(
     token: string | undefined,
     expected: { client_id: string; redirect_uri: string; code_challenge: string },
     now = Date.now()
@@ -161,13 +161,26 @@ export class AuthStore {
     if (!token) return false;
     const entry = this.csrfTokens.get(token);
     if (!entry) return false;
-    this.csrfTokens.delete(token);
     return (
       entry.expMs > now &&
       entry.client_id === expected.client_id &&
       entry.redirect_uri === expected.redirect_uri &&
       entry.code_challenge === expected.code_challenge
     );
+  }
+
+  deleteCsrfToken(token: string | undefined): void {
+    if (token) this.csrfTokens.delete(token);
+  }
+
+  consumeCsrfToken(
+    token: string | undefined,
+    expected: { client_id: string; redirect_uri: string; code_challenge: string },
+    now = Date.now()
+  ): boolean {
+    const valid = this.validateCsrfToken(token, expected, now);
+    if (token) this.csrfTokens.delete(token);
+    return valid;
   }
 
   pruneExpiredCsrfTokens(now = Date.now()): number {
@@ -256,6 +269,32 @@ export class AuthStore {
     });
     this.save();
     return { access_token, refresh_token, token_type: "Bearer", expires_in };
+  }
+}
+
+export function extractTokenClientId(req: Pick<Request, "headers" | "body">): string | undefined {
+  const fromBody = asString(req.body?.client_id)?.trim();
+  if (fromBody) return fromBody;
+
+  const auth = asString(req.headers?.authorization);
+  if (!auth) return undefined;
+  const match = /^Basic\s+(.+)$/i.exec(auth.trim());
+  if (!match) return undefined;
+
+  try {
+    const decoded = Buffer.from(match[1]!.trim(), "base64").toString("utf8");
+    const colonIdx = decoded.indexOf(":");
+    const rawUser = colonIdx >= 0 ? decoded.slice(0, colonIdx) : decoded;
+    if (!rawUser) return undefined;
+    try {
+      const unescaped = decodeURIComponent(rawUser.replace(/\+/g, " ")).trim();
+      return unescaped || undefined;
+    } catch {
+      const trimmed = rawUser.trim();
+      return trimmed || undefined;
+    }
+  } catch {
+    return undefined;
   }
 }
 
@@ -427,7 +466,7 @@ export function registerOAuthRoutes(app: Express, publicUrl: string, store: Auth
         .send(renderAuthErrorPage("Unrecognized client", "Unknown client_id or unregistered redirect_uri.", 400));
       return;
     }
-    if (!store.hasActivePairingCode()) {
+    if (!store.hasActivePairingCode() || !store.bootPairingCode) {
       res
         .status(403)
         .type("html")
@@ -480,7 +519,7 @@ export function registerOAuthRoutes(app: Express, publicUrl: string, store: Auth
         .send(renderAuthErrorPage("Unrecognized client", "Unknown client_id or unregistered redirect_uri.", 400));
       return;
     }
-    if (!store.consumeCsrfToken(csrf_token, { client_id, redirect_uri, code_challenge })) {
+    if (!store.validateCsrfToken(csrf_token, { client_id, redirect_uri, code_challenge })) {
       res
         .status(403)
         .type("html")
@@ -494,6 +533,9 @@ export function registerOAuthRoutes(app: Express, publicUrl: string, store: Auth
       return;
     }
     const result = store.consumePairingCode(pairing_code);
+    if (result.ok || result.locked || result.expired) {
+      store.deleteCsrfToken(csrf_token);
+    }
     if (!result.ok) {
       if (result.expired) {
         res
@@ -542,7 +584,7 @@ export function registerOAuthRoutes(app: Express, publicUrl: string, store: Auth
 
   app.post("/token", applyOAuthSecurityHeaders, (req: Request, res: Response) => {
     const grant_type = asString(req.body?.grant_type);
-    const client_id = asString(req.body?.client_id);
+    const client_id = extractTokenClientId(req);
     const code = asString(req.body?.code);
     const code_verifier = asString(req.body?.code_verifier);
     const redirect_uri = asString(req.body?.redirect_uri);

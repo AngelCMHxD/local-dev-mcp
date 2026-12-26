@@ -8,6 +8,7 @@ import {
   AuthStore,
   createBearerAuthMiddleware,
   extractClientIp,
+  extractTokenClientId,
   isValidRedirectUri,
   registerOAuthRoutes,
   safeEqual,
@@ -1094,14 +1095,8 @@ describe("OAuth HTTP integration", () => {
       });
       expect(wrongCode.status).toBe(403);
 
-      // Fetch a fresh CSRF token since csrf1 was single-use
-      const okGet2 = await fetch(
-        `${base}/authorize?client_id=${client_id}&redirect_uri=${encodeURIComponent(redirectUri)}&state=xyz&code_challenge=${challenge}&code_challenge_method=S256`
-      );
-      const csrf2 = extractCsrf(await okGet2.text());
-      expect(csrf2).not.toBe(csrf1);
-
-      // 6. POST /authorize succeeds with valid pairing code + CSRF token
+      // 6. Retrying with the same CSRF token after a mistyped code succeeds (Back button UX),
+      //    and then the CSRF token is consumed so replays are rejected.
       const okAuth = await fetch(`${base}/authorize`, {
         method: "POST",
         headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -1110,7 +1105,7 @@ describe("OAuth HTTP integration", () => {
           redirect_uri: redirectUri,
           state: "xyz",
           code_challenge: challenge,
-          csrf_token: csrf2,
+          csrf_token: csrf1,
           pairing_code: pairingCode,
         }),
         redirect: "manual",
@@ -1120,6 +1115,23 @@ describe("OAuth HTTP integration", () => {
       expect(loc.searchParams.get("state")).toBe("xyz");
       expect(loc.searchParams.get("iss")).toBe(publicUrl);
       const authCode = loc.searchParams.get("code")!;
+
+      // Replaying the consumed CSRF token must be rejected
+      const replayCsrf = await fetch(`${base}/authorize`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          client_id,
+          redirect_uri: redirectUri,
+          state: "xyz",
+          code_challenge: challenge,
+          csrf_token: csrf1,
+          pairing_code: pairingCode,
+        }),
+        redirect: "manual",
+      });
+      expect(replayCsrf.status).toBe(403);
+      expect(await replayCsrf.text()).toContain("Invalid or expired form session");
 
       // 7. POST /token exchanges code + PKCE verifier
       const tokRes = await fetch(`${base}/token`, {
@@ -1298,6 +1310,53 @@ describe("OAuth HTTP integration", () => {
           }),
         });
         expect(missingCidRes.status).toBe(400);
+
+        // POST /token accepts client_id via Authorization: Basic fallback and rejects mismatches
+        expect(extractTokenClientId({ body: { client_id: "body_id" }, headers: { authorization: `Basic ${Buffer.from("hdr_id:sec").toString("base64")}` } })).toBe("body_id");
+        expect(extractTokenClientId({ body: {}, headers: { authorization: `Basic ${Buffer.from("hdr_id:sec").toString("base64")}` } })).toBe("hdr_id");
+        expect(extractTokenClientId({ body: {}, headers: { authorization: "Bearer some-token" } })).toBeUndefined();
+
+        store.authCodes.set("code_basic_cid", {
+          client_id: activeClientId,
+          redirect_uri: "https://active.test/cb",
+          code_challenge: sha256Base64Url(verifier),
+          expMs: Date.now() + 60_000,
+        });
+        const basicAuthRes = await fetch(`${base}/token`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/x-www-form-urlencoded",
+            authorization: `Basic ${Buffer.from(`${activeClientId}:`).toString("base64")}`,
+          },
+          body: new URLSearchParams({
+            grant_type: "authorization_code",
+            code: "code_basic_cid",
+            redirect_uri: "https://active.test/cb",
+            code_verifier: verifier,
+          }),
+        });
+        expect(basicAuthRes.status).toBe(200);
+
+        store.authCodes.set("code_basic_wrong", {
+          client_id: activeClientId,
+          redirect_uri: "https://active.test/cb",
+          code_challenge: sha256Base64Url(verifier),
+          expMs: Date.now() + 60_000,
+        });
+        const basicWrongRes = await fetch(`${base}/token`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/x-www-form-urlencoded",
+            authorization: `Basic ${Buffer.from("wrong_client:secret").toString("base64")}`,
+          },
+          body: new URLSearchParams({
+            grant_type: "authorization_code",
+            code: "code_basic_wrong",
+            redirect_uri: "https://active.test/cb",
+            code_verifier: verifier,
+          }),
+        });
+        expect(basicWrongRes.status).toBe(400);
 
         // Rotated access token remains accepted briefly in memory for in-flight requests,
         // expires after grace window, and is invalidated immediately if session is revoked
