@@ -36,6 +36,7 @@ import {
   buildSafeEnv,
   cleanCommandOutput,
   collapseRepeatedLines,
+  collapseTemplatedLines,
   compileIncludeFilter,
   compressCommandOutput,
   GitignoreMatcher,
@@ -402,6 +403,78 @@ describe("token & efficiency helpers", () => {
     // Short runs where the note would be longer than the lines themselves stay verbatim
     expect(out).toContain("}\n}\n}");
     expect(out.endsWith("done")).toBe(true);
+  });
+
+  test("collapseTemplatedLines collapses repetitive warning runs across directories and preserves quotes", () => {
+    const crlfWarnings = [
+      "[stderr]",
+      "warning: in the working copy of 'src/auth.ts', LF will be replaced by CRLF the next time Git touches it",
+      "warning: in the working copy of 'src/index.ts', LF will be replaced by CRLF the next time Git touches it",
+      "warning: in the working copy of 'tests/mcp.test.ts', LF will be replaced by CRLF the next time Git touches it",
+      "warning: in the working copy of 'README.md', LF will be replaced by CRLF the next time Git touches it",
+      "warning: in the working copy of 'package.json', LF will be replaced by CRLF the next time Git touches it",
+      "Everything up-to-date",
+    ].join("\n");
+
+    const out = collapseTemplatedLines(crlfWarnings);
+    expect(out).toBe(
+      [
+        "[stderr]",
+        "warning: in the working copy of [5 items: 'src/auth.ts', 'src/index.ts', 'tests/mcp.test.ts', +2 more], LF will be replaced by CRLF the next time Git touches it",
+        "Everything up-to-date",
+      ].join("\n")
+    );
+
+    // Works with empty suffix when fixed prefix is long enough
+    const trailingVar = [
+      "WARNING: deprecated configuration option ignored: legacy_alpha",
+      "WARNING: deprecated configuration option ignored: legacy_beta",
+      "WARNING: deprecated configuration option ignored: legacy_gamma",
+      "WARNING: deprecated configuration option ignored: other_delta",
+    ].join("\n");
+    expect(collapseTemplatedLines(trailingVar)).toBe(
+      "WARNING: deprecated configuration option ignored: [4 items: legacy_alpha, legacy_beta, legacy_gamma, +1 more]"
+    );
+
+    // Integrates with compressCommandOutput only when compactOutput=true
+    expect(compressCommandOutput(crlfWarnings, 24_000, true)).toContain("[5 items: 'src/auth.ts'");
+    expect(compressCommandOutput(crlfWarnings, 24_000, false)).toBe(crlfWarnings);
+  });
+
+  test("collapseTemplatedLines leaves short runs, unrelated warnings, errors, and normal data untouched", () => {
+    // 3 lines (< minRun of 4) stays verbatim
+    const shortRun = [
+      "warning: in the working copy of 'src/a.ts', LF will be replaced by CRLF the next time Git touches it",
+      "warning: in the working copy of 'src/b.ts', LF will be replaced by CRLF the next time Git touches it",
+      "warning: in the working copy of 'src/c.ts', LF will be replaced by CRLF the next time Git touches it",
+    ].join("\n");
+    expect(collapseTemplatedLines(shortRun)).toBe(shortRun);
+
+    // Unrelated warnings sharing only "warning: " must NOT collapse
+    const unrelated = [
+      "warning: disk space is running low on volume C",
+      "warning: peer dependency version mismatch detected",
+      "warning: TLS certificate expires in 10 days",
+      "warning: fallback cache directory is not writable",
+    ].join("\n");
+    expect(collapseTemplatedLines(unrelated)).toBe(unrelated);
+
+    // Errors/failures and normal stdout data must NOT collapse
+    const errorsAndData = [
+      "src/a.ts(1,1): error TS2322: Type 'string' is not assignable to type 'number'.",
+      "src/b.ts(2,1): error TS2322: Type 'string' is not assignable to type 'number'.",
+      "src/c.ts(3,1): error TS2322: Type 'string' is not assignable to type 'number'.",
+      "src/d.ts(4,1): error TS2322: Type 'string' is not assignable to type 'number'.",
+      "warning: failed to resolve required dependency 'pkg-a' during build",
+      "warning: failed to resolve required dependency 'pkg-b' during build",
+      "warning: failed to resolve required dependency 'pkg-c' during build",
+      "warning: failed to resolve required dependency 'pkg-d' during build",
+      "User alice has active role editor in workspace",
+      "User bob has active role editor in workspace",
+      "User charlie has active role editor in workspace",
+      "User dave has active role editor in workspace",
+    ].join("\n");
+    expect(collapseTemplatedLines(errorsAndData)).toBe(errorsAndData);
   });
 
   test("compressCommandOutput rescues diagnostic lines from omitted middle and respects compactOutput=false", () => {
