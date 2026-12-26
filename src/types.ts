@@ -41,6 +41,7 @@ export interface OptimizationConfig {
   compactOutput: boolean;
   activityLog: boolean;
   verboseLog: boolean;
+  clipboard: boolean;
   disabledTools: Set<string>;
 }
 
@@ -52,6 +53,7 @@ export interface YamlOptionsConfig {
   compactOutput?: boolean;
   activityLog?: boolean;
   verbose?: boolean;
+  clipboard?: boolean;
   disabledTools?: string[];
 }
 
@@ -94,6 +96,7 @@ export interface SavedConfig {
   compactOutput?: boolean;
   activityLog?: boolean;
   verboseLog?: boolean;
+  clipboard?: boolean;
   tunnel?: TunnelProvider;
   disabledTools?: string[];
 }

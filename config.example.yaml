@@ -55,4 +55,5 @@ options:
   stripAnsi: true
   compactOutput: true
   activityLog: true
+  clipboard: true
   disabledTools: []

@@ -2,6 +2,7 @@ import * as p from "@clack/prompts";
 import { NodeStreamableHTTPServerTransport } from "@modelcontextprotocol/node";
 import express, { type Request, type Response } from "express";
 import { AuthStore, createBearerAuthMiddleware, registerOAuthRoutes } from "./auth.ts";
+import { SmartClipboard } from "./clipboard.ts";
 import { loadYamlConfig, parseCliArgs, resolveConfigPath } from "./config.ts";
 import { loadBuiltInPresets } from "./presets.ts";
 import { ProcessManager } from "./processes.ts";
@@ -60,7 +61,16 @@ async function main() {
   app.use(express.json({ limit: "512kb" }));
   app.use(express.urlencoded({ extended: false }));
 
-  registerOAuthRoutes(app, cfg.publicUrl, store);
+  const smartClipboard = new SmartClipboard(!cfg.headless && cfg.clipboard);
+  registerOAuthRoutes(app, cfg.publicUrl, store, {
+    onAuthorizePage({ pairingCode, clientName, hostname }) {
+      if (smartClipboard.copyPairingCodeOnce(pairingCode)) {
+        const who = clientName ? `${clientName} (${hostname})` : hostname;
+        const msg = `[clipboard] Copied pairing code for ${who}`;
+        console.log(process.stdout.isTTY ? `\x1b[2m${msg}\x1b[0m` : msg);
+      }
+    },
+  });
   const requireBearerAuth = createBearerAuthMiddleware(cfg.publicUrl, store);
 
   app.post("/mcp", requireBearerAuth, async (req: Request, res: Response) => {
@@ -105,14 +115,19 @@ async function main() {
       `ansiStrip=${cfg.stripAnsi ? "on" : "off"}`,
       `activityLog=${cfg.activityLog ? "on" : "off"}`,
       `verbose=${cfg.verboseLog ? "on" : "off"}`,
+      `clipboard=${cfg.clipboard ? "on" : "off"}`,
     ];
     if (cfg.disabledTools.size > 0) {
       optParts.push(`disabled=[${[...cfg.disabledTools].join(",")}]`);
     }
 
+    const endpointUrl = `${cfg.publicUrl}/mcp`;
+    const shouldAutoCopyUrl = Boolean(store.bootPairingCode || cfg.tunnel?.provider === "cloudflared");
+    const copiedUrl = shouldAutoCopyUrl && smartClipboard.copy(endpointUrl);
+
     const lines = [
       `Endpoint:   http://127.0.0.1:${cfg.port}/mcp`,
-      `Public URL: ${cfg.publicUrl}/mcp${cfg.tunnel ? ` (${cfg.tunnel.provider})` : ""}`,
+      `Public URL: ${endpointUrl}${cfg.tunnel ? ` (${cfg.tunnel.provider})` : ""}${copiedUrl ? " [copied to clipboard]" : ""}`,
       `Mode:       ${cfg.mode.toUpperCase()}`,
       `Sessions:   ${store.sessions.size} active`,
       `Options:    ${optParts.join(", ")}`,
