@@ -110,6 +110,12 @@ export function resolveOptimizationConfig(
     saved.verboseLog ??
     false;
 
+  const clipboard =
+    parseBoolValue(flags.clipboard) ??
+    parseBoolValue(env.MCP_CLIPBOARD) ??
+    saved.clipboard ??
+    true;
+
   const disabledList =
     parseCsvStrings(flags["disable-tools"]) ??
     parseCsvStrings(env.MCP_DISABLE_TOOLS) ??
@@ -124,6 +130,7 @@ export function resolveOptimizationConfig(
     compactOutput,
     activityLog,
     verboseLog,
+    clipboard,
     disabledTools: new Set(disabledList),
   };
 }
@@ -222,6 +229,7 @@ export function yamlToSavedConfig(yaml: YamlConfig): SavedConfig {
     ...(opt.compactOutput !== undefined ? { compactOutput: opt.compactOutput } : {}),
     ...(opt.activityLog !== undefined ? { activityLog: opt.activityLog } : {}),
     ...(opt.verbose !== undefined ? { verboseLog: opt.verbose } : {}),
+    ...(opt.clipboard !== undefined ? { clipboard: opt.clipboard } : {}),
     ...(opt.disabledTools !== undefined ? { disabledTools: opt.disabledTools } : {}),
   };
 }
@@ -271,6 +279,7 @@ export function savedToYamlConfig(saved: SavedConfig, workspacesMap?: Map<string
       ...(saved.compactOutput !== undefined ? { compactOutput: saved.compactOutput } : {}),
       ...(saved.activityLog !== undefined ? { activityLog: saved.activityLog } : {}),
       ...(saved.verboseLog !== undefined ? { verbose: saved.verboseLog } : {}),
+      ...(saved.clipboard !== undefined ? { clipboard: saved.clipboard } : {}),
       ...(saved.disabledTools !== undefined ? { disabledTools: saved.disabledTools } : {}),
     },
   };

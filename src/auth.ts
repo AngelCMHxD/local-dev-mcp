@@ -172,7 +172,21 @@ export function createAuthorizeRateLimiter(maxAttempts = 10, windowMs = 60_000) 
   };
 }
 
-export function registerOAuthRoutes(app: Express, publicUrl: string, store: AuthStore): void {
+export interface OAuthRouteHooks {
+  onAuthorizePage?: (info: {
+    pairingCode: string;
+    clientId: string;
+    clientName?: string;
+    hostname: string;
+  }) => void;
+}
+
+export function registerOAuthRoutes(
+  app: Express,
+  publicUrl: string,
+  store: AuthStore,
+  hooks?: OAuthRouteHooks
+): void {
   const protectedResourceMetadata = {
     resource: `${publicUrl}/mcp`,
     authorization_servers: [publicUrl],
@@ -254,13 +268,20 @@ export function registerOAuthRoutes(app: Express, publicUrl: string, store: Auth
     }
 
     const client = store.clients.get(client_id);
+    const hostname = new URL(redirect_uri).hostname;
+    hooks?.onAuthorizePage?.({
+      pairingCode: store.bootPairingCode,
+      clientId: client_id,
+      ...(client?.client_name ? { clientName: client.client_name } : {}),
+      hostname,
+    });
     res.type("html").send(
       renderAuthorizePage({
         clientId: client_id,
         redirectUri: redirect_uri,
         state,
         codeChallenge: code_challenge,
-        hostname: new URL(redirect_uri).hostname,
+        hostname,
         clientName: client?.client_name,
       })
     );

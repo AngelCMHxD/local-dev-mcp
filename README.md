@@ -6,7 +6,7 @@ A local Model Context Protocol (MCP) server that gives any Streamable HTTP MCP c
 
 ## Features
 
-- **Self-hosted OAuth 2.1:** Uses a single-use pairing code printed in your terminal on boot.
+- **Self-hosted OAuth 2.1 + smart clipboard:** Uses a single-use pairing code printed in your terminal on boot, auto-copying the `/mcp` URL on startup and swapping in the pairing code when the OAuth popup opens.
 - **Persistent sessions:** Saves OAuth sessions with interactive revocation on boot.
 - **Multi-workspace folder jail:** Expose one or more named directories with symlink/traversal blocking and write protection.
 - **Four permission modes:** Choose between `review`, `auto`, `turbo`, and `full` (unrestricted) at startup.
@@ -25,7 +25,7 @@ bun install
 
 ### 2. Expose port `3456` over HTTPS
 
-Clients connects to your server over HTTPS. Use **Tailscale Funnel** or **Cloudflare Tunnel**:
+Clients connect to your server over HTTPS. Use [**Tailscale Funnel**](https://tailscale.com/download) or [**Cloudflare Tunnel**](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) (or let `bun start` launch either one automatically with `--tunnel=tailscale` / `--tunnel=cloudflared`):
 
 ```bash
 # Tailscale Funnel
@@ -34,6 +34,17 @@ tailscale funnel 3456
 # Or Cloudflare Tunnel (ephemeral URL)
 cloudflared tunnel --url http://127.0.0.1:3456
 ```
+
+<details>
+<summary>Install Tailscale / cloudflared (Windows · macOS · Linux)</summary>
+
+| OS | Tailscale | Cloudflare Tunnel (`cloudflared`) |
+| :--- | :--- | :--- |
+| **Windows** | `winget install Tailscale.Tailscale` | `winget install Cloudflare.cloudflared` |
+| **macOS** | `brew install --cask tailscale` | `brew install cloudflared` |
+| **Linux** | `curl -fsSL https://tailscale.com/install.sh \| sh` | See [official packages](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) |
+
+</details>
 
 Copy the generated `https://...` base URL (without `/mcp`).
 
@@ -104,7 +115,8 @@ Press while the server is running:
 - `m` — Cycle permission mode (`review` → `auto` → `turbo`)
 - `f` — Toggle `full` mode (requires confirmation to enable; instant to disable)
 - `w` — List workspaces and optionally add a new folder at runtime
-- `p` — Mint a new one-time OAuth pairing code
+- `c` — Copy the public `/mcp` endpoint URL to your clipboard
+- `p` — Mint a new one-time OAuth pairing code (and copy it to your clipboard)
 - `r` — Interactively revoke saved OAuth sessions
 - `?` / `h` — Show hotkey help
 
@@ -136,6 +148,7 @@ Copy [`config.example.yaml`](config.example.yaml) to `config.yaml` for a clean, 
 | `--no-compact` / `--compact` | Toggle compact tree, grouped search output, and deterministic log compression (repeated-line collapsing & mid-log diagnostic extraction) (default: on). |
 | `--no-strip-ansi` / `--strip-ansi` | Toggle ANSI escape & `\r` progress bar cleanup + `NO_COLOR=1` in `run_command` (default: on). |
 | `--no-activity-log` / `--activity-log` | Toggle real-time per-tool activity log in the server terminal (default: on). |
+| `--no-clipboard` / `--clipboard` | Toggle smart clipboard auto-copy for the `/mcp` URL on boot and the pairing code on `/authorize` (default: on). |
 | `--verbose` / `--no-verbose` | Show compact diffs and command output previews in the terminal log (default: off; press `v` at runtime to toggle, or `d` during `review` approval prompts). |
 | `--disable-tools=<list>` | Comma-separated tool names to hide from MCP registration (e.g. `delete_file,move_file`). |
 
@@ -159,6 +172,7 @@ Bun automatically loads `.env` files in the project root:
 - `MCP_COMPACT_OUTPUT=0` — Revert to legacy flat output for `list_files`/`search_files` and plain truncation for `run_command`.
 - `MCP_STRIP_ANSI=0` — Keep raw ANSI escape sequences in `run_command`.
 - `MCP_ACTIVITY_LOG=0` — Disable live terminal activity log.
+- `MCP_CLIPBOARD=0` — Disable automatic clipboard copy for the `/mcp` URL and pairing code.
 - `MCP_VERBOSE=1` — Start with verbose terminal logs and diff previews enabled.
 - `MCP_DISABLE_TOOLS` — Comma-separated tool names to omit from registration.
 - `MCP_CONFIG` — Path to YAML config file (default: `./config.yaml`).
@@ -174,6 +188,7 @@ Bun automatically loads `.env` files in the project root:
 │   ├── index.ts       # Express server & Streamable HTTP /mcp endpoint
 │   ├── auth.ts        # AuthStore (.mcp-tokens.json), OAuth 2.1 routes & Bearer middleware
 │   ├── auth-page.ts   # OAuth approval/error HTML templates & standalone preview server
+│   ├── clipboard.ts   # Cross-platform clipboard writer & one-shot pairing code helper
 │   ├── config.ts      # CLI flag parsing, YAML/JSON config loader & workspace parser
 │   ├── diff.ts        # Zero-dependency compact diff formatter for verbose logs & approvals
 │   ├── jail.ts        # Multi-workspace path/symlink jail & command preset validator

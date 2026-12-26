@@ -13,6 +13,7 @@ import {
   sha256Base64Url,
 } from "../src/auth.ts";
 import { renderAuthErrorPage, renderAuthorizePage } from "../src/auth-page.ts";
+import { copyToClipboard, getClipboardCommands, SmartClipboard } from "../src/clipboard.ts";
 import {
   extractWorkspaceOverrides,
   loadYamlConfig,
@@ -510,6 +511,7 @@ describe("MCP tools optimizations", () => {
     compactOutput: true,
     activityLog: false,
     verboseLog: false,
+    clipboard: false,
     disabledTools: new Set(),
     ...overrides,
   });
@@ -867,6 +869,7 @@ describe("read_image tool", () => {
         compactOutput: true,
         activityLog: false,
         verboseLog: false,
+        clipboard: false,
         disabledTools: new Set(),
       };
 
@@ -1143,5 +1146,121 @@ describe("OAuth HTTP integration", () => {
     expect(errHtml).toContain("HTTP 403");
     expect(errHtml).not.toContain("<now>");
     expect(errHtml).toContain("Bad &#38; wrong");
+  });
+});
+
+describe("smart clipboard", () => {
+  test("selects appropriate commands per platform and environment", () => {
+    expect(getClipboardCommands("win32", {})).toEqual([{ cmd: "clip", args: [] }]);
+    expect(getClipboardCommands("darwin", {})).toEqual([{ cmd: "pbcopy", args: [] }]);
+    expect(getClipboardCommands("linux", {})).toEqual([]);
+    expect(getClipboardCommands("linux", { WAYLAND_DISPLAY: "wayland-0" })).toEqual([
+      { cmd: "wl-copy", args: [] },
+    ]);
+    expect(getClipboardCommands("linux", { DISPLAY: ":0" })).toEqual([
+      { cmd: "xclip", args: ["-selection", "clipboard"] },
+      { cmd: "xsel", args: ["--clipboard", "--input"] },
+    ]);
+    expect(getClipboardCommands("linux", { WSL_DISTRO_NAME: "Ubuntu" })).toEqual([
+      { cmd: "clip.exe", args: [] },
+    ]);
+  });
+
+  test("copyToClipboard tries fallbacks and fails safely when unavailable", () => {
+    const tried: string[] = [];
+    const ok = copyToClipboard("https://example.test/mcp", {
+      platform: "linux",
+      env: { DISPLAY: ":0" },
+      runner(cmd) {
+        tried.push(cmd);
+        return cmd === "xsel";
+      },
+    });
+    expect(ok).toBe(true);
+    expect(tried).toEqual(["xclip", "xsel"]);
+
+    expect(copyToClipboard("", { platform: "win32", runner: () => true })).toBe(false);
+    expect(copyToClipboard("abc", { platform: "linux", env: {}, runner: () => true })).toBe(false);
+  });
+
+  test("SmartClipboard copies each pairing code at most once on /authorize", () => {
+    const writes: string[] = [];
+    const sc = new SmartClipboard(true, (t) => {
+      writes.push(t);
+      return true;
+    });
+
+    expect(sc.copy("https://mcp.test/mcp")).toBe(true);
+    expect(sc.copyPairingCodeOnce("code-1")).toBe(true);
+    expect(sc.copyPairingCodeOnce("code-1")).toBe(false);
+    expect(sc.copyPairingCodeOnce("code-2")).toBe(true);
+    expect(writes).toEqual(["https://mcp.test/mcp", "code-1", "code-2"]);
+
+    const disabled = new SmartClipboard(false, () => true);
+    expect(disabled.copy("x")).toBe(false);
+    expect(disabled.copyPairingCodeOnce("code-3")).toBe(false);
+  });
+
+  test("parses --no-clipboard, MCP_CLIPBOARD, and YAML options.clipboard", () => {
+    expect(resolveOptimizationConfig({}, {}, {}).clipboard).toBe(true);
+    expect(resolveOptimizationConfig(parseCliArgs(["--no-clipboard"]), {}, {}).clipboard).toBe(false);
+    expect(resolveOptimizationConfig({}, { MCP_CLIPBOARD: "0" }, {}).clipboard).toBe(false);
+    expect(resolveOptimizationConfig(parseCliArgs(["--clipboard"]), { MCP_CLIPBOARD: "0" }, {}).clipboard).toBe(true);
+
+    const saved = yamlToSavedConfig({ options: { clipboard: false } });
+    expect(saved.clipboard).toBe(false);
+    expect(savedToYamlConfig(saved).options?.clipboard).toBe(false);
+  });
+
+  test("onAuthorizePage hook fires only on valid registered GET /authorize with active code", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "mcp-clip-hook-"));
+    const publicUrl = "https://mcp.example.test";
+    const store = new AuthStore(path.join(tmpDir, "tokens.json"));
+    const pairingCode = store.mintPairingCode();
+    const events: Array<{ pairingCode: string; hostname: string; clientName?: string }> = [];
+
+    const app = express();
+    app.use(express.json());
+    registerOAuthRoutes(app, publicUrl, store, {
+      onAuthorizePage(info) {
+        events.push({ pairingCode: info.pairingCode, hostname: info.hostname, clientName: info.clientName });
+      },
+    });
+
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, "127.0.0.1", () => resolve(s));
+    });
+    const addr = server.address();
+    const base = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+
+    try {
+      const redirectUri = "https://gemini.google.com/oauth/callback";
+      const regRes = await fetch(`${base}/register`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ redirect_uris: [redirectUri], client_name: "Gemini Web" }),
+      });
+      const { client_id } = (await regRes.json()) as { client_id: string };
+      const challenge = sha256Base64Url("verifier-12345");
+
+      // Unregistered redirect must NOT trigger hook
+      const badRes = await fetch(
+        `${base}/authorize?client_id=${client_id}&redirect_uri=https://evil.test/cb&code_challenge=${challenge}&code_challenge_method=S256`
+      );
+      expect(badRes.status).toBe(400);
+      expect(events.length).toBe(0);
+
+      // Valid request triggers hook with pairing code & client info
+      const okRes = await fetch(
+        `${base}/authorize?client_id=${client_id}&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${challenge}&code_challenge_method=S256`
+      );
+      expect(okRes.status).toBe(200);
+      expect(events).toEqual([
+        { pairingCode, hostname: "gemini.google.com", clientName: "Gemini Web" },
+      ]);
+    } finally {
+      server.close();
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });
