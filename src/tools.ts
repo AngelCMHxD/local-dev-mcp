@@ -11,6 +11,7 @@ import {
   isCommandInPresets,
   isReadOnlyGit,
   isSensitiveEnvFile,
+  isSensitiveMcpStateFile,
   resolveExistingPath,
   resolveWritablePath,
 } from "./jail.ts";
@@ -426,7 +427,7 @@ export function createMcpServer(
                 : matcher;
               await walk(full, childMatcher);
             } else if (e.isFile()) {
-              if (cfg.mode !== "full" && isSensitiveEnvFile(e.name)) continue;
+              if (cfg.mode !== "full" && (isSensitiveEnvFile(e.name) || isSensitiveMcpStateFile(e.name))) continue;
               if (isBinaryExtension(e.name) || isNoisySearchFile(e.name)) continue;
               if (includeFilter && !includeFilter(relPosix)) continue;
 

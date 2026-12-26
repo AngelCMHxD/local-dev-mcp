@@ -7,6 +7,7 @@ export interface AuthorizePageParams {
   codeChallenge: string;
   hostname: string;
   clientName?: string;
+  csrfToken?: string;
 }
 
 export function escapeHtml(s: string): string {
@@ -650,7 +651,7 @@ const THEME_BUTTON_AND_SCRIPT = `
 `;
 
 export function renderAuthorizePage(params: AuthorizePageParams): string {
-  const { clientId, redirectUri, state, codeChallenge, hostname, clientName } = params;
+  const { clientId, redirectUri, state, codeChallenge, hostname, clientName, csrfToken } = params;
   const clientRow = clientName
     ? `
         <div class="dest-card stagger-2" style="margin-bottom:0.65rem">
@@ -701,6 +702,7 @@ export function renderAuthorizePage(params: AuthorizePageParams): string {
           <input type="hidden" name="redirect_uri" value="${escapeHtml(redirectUri)}" />
           <input type="hidden" name="state" value="${escapeHtml(state)}" />
           <input type="hidden" name="code_challenge" value="${escapeHtml(codeChallenge)}" />
+          ${csrfToken ? `<input type="hidden" name="csrf_token" value="${escapeHtml(csrfToken)}" />` : ""}
           <label for="pairing_code">Pairing Code</label>
           <div class="input-wrap">
             <input id="pairing_code" name="pairing_code" type="password" placeholder="Paste code from terminal" autocomplete="off" required />
