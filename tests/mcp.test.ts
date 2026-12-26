@@ -1279,6 +1279,42 @@ describe("OAuth HTTP integration", () => {
         expect(res.status).toBe(400);
         expect(store.sessions.has(session.id)).toBe(false);
 
+        // POST /token rejects authorization_code exchange when client_id is omitted
+        const verifier = "verifier-requiring-client-id-12345";
+        store.authCodes.set("code_missing_cid", {
+          client_id: activeClientId,
+          redirect_uri: "https://active.test/cb",
+          code_challenge: sha256Base64Url(verifier),
+          expMs: Date.now() + 60_000,
+        });
+        const missingCidRes = await fetch(`${base}/token`, {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            grant_type: "authorization_code",
+            code: "code_missing_cid",
+            redirect_uri: "https://active.test/cb",
+            code_verifier: verifier,
+          }),
+        });
+        expect(missingCidRes.status).toBe(400);
+
+        // Rotated access token remains accepted briefly in memory for in-flight requests,
+        // expires after grace window, and is invalidated immediately if session is revoked
+        const t0 = 1_000_000;
+        const tok1 = store.issueSessionTokens(activeClientId, undefined, t0);
+        const sessId = store.findSessionByAccessToken(tok1.access_token, t0)!.id;
+        const tok2 = store.issueSessionTokens(activeClientId, sessId, t0 + 10_000);
+        expect(store.findSessionByAccessToken(tok2.access_token, t0 + 10_000)?.id).toBe(sessId);
+        expect(store.findSessionByAccessToken(tok1.access_token, t0 + 25_000)?.id).toBe(sessId);
+        expect(store.findSessionByAccessToken(tok1.access_token, t0 + 10_000 + AuthStore.ACCESS_TOKEN_ROTATION_GRACE_MS)).toBeUndefined();
+
+        const tok3 = store.issueSessionTokens(activeClientId, sessId, t0 + 20_000);
+        expect(store.findSessionByAccessToken(tok2.access_token, t0 + 25_000)?.id).toBe(sessId);
+        store.sessions.delete(sessId);
+        expect(store.findSessionByAccessToken(tok3.access_token, t0 + 25_000)).toBeUndefined();
+        expect(store.findSessionByAccessToken(tok2.access_token, t0 + 25_000)).toBeUndefined();
+
         // POST /register enforces rate limiting
         let sawRegister429 = false;
         for (let i = 0; i < 12; i++) {

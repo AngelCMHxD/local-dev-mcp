@@ -45,6 +45,7 @@ export class AuthStore {
   static readonly PAIRING_CODE_TTL_MS = 15 * 60 * 1000;
   static readonly CSRF_TOKEN_TTL_MS = 10 * 60 * 1000;
   static readonly REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+  static readonly ACCESS_TOKEN_ROTATION_GRACE_MS = 30 * 1000;
   static readonly MAX_REGISTERED_CLIENTS = 64;
   static readonly MAX_CSRF_TOKENS = 200;
 
@@ -55,6 +56,7 @@ export class AuthStore {
   public readonly authCodes = new Map<string, AuthCodeEntry>();
   public readonly csrfTokens = new Map<string, CsrfTokenEntry>();
   public readonly sessions = new Map<string, SessionToken>();
+  private readonly rotatedAccessTokens = new Map<string, { sessionId: string; expMs: number }>();
 
   constructor(private readonly storePath = TOKEN_STORE_PATH) {}
 
@@ -195,11 +197,22 @@ export class AuthStore {
     return removed;
   }
 
-  findSessionByAccessToken(token: string): SessionToken | undefined {
+  findSessionByAccessToken(token: string, now = Date.now()): SessionToken | undefined {
     for (const s of this.sessions.values()) {
       if (safeEqual(s.access_token, token)) return s;
     }
-    return undefined;
+    let matchedSession: SessionToken | undefined;
+    for (const [prevToken, entry] of this.rotatedAccessTokens.entries()) {
+      const parent = this.sessions.get(entry.sessionId);
+      if (!parent || entry.expMs <= now) {
+        this.rotatedAccessTokens.delete(prevToken);
+        continue;
+      }
+      if (safeEqual(prevToken, token)) {
+        matchedSession = parent;
+      }
+    }
+    return matchedSession;
   }
 
   findSessionByRefreshToken(token: string): SessionToken | undefined {
@@ -216,6 +229,20 @@ export class AuthStore {
     const now = new Date(nowMs).toISOString();
     const id = existingSessionId ?? `sess_${crypto.randomBytes(4).toString("hex")}`;
     const prev = existingSessionId ? this.sessions.get(existingSessionId) : undefined;
+
+    for (const [prevToken, entry] of this.rotatedAccessTokens.entries()) {
+      if (entry.expMs <= nowMs || !this.sessions.has(entry.sessionId)) {
+        this.rotatedAccessTokens.delete(prevToken);
+      }
+    }
+    if (prev && prev.expMs > nowMs) {
+      // Keep the immediately previous access token valid briefly in memory so
+      // concurrent in-flight MCP requests don't fail with 401 during rotation.
+      this.rotatedAccessTokens.set(prev.access_token, {
+        sessionId: id,
+        expMs: Math.min(prev.expMs, nowMs + AuthStore.ACCESS_TOKEN_ROTATION_GRACE_MS),
+      });
+    }
 
     this.sessions.set(id, {
       id,
@@ -528,7 +555,8 @@ export function registerOAuthRoutes(app: Express, publicUrl: string, store: Auth
       if (
         !entry ||
         entry.expMs < Date.now() ||
-        (client_id && client_id !== entry.client_id) ||
+        !client_id ||
+        client_id !== entry.client_id ||
         entry.redirect_uri !== redirect_uri ||
         !code_verifier ||
         !safeEqual(sha256Base64Url(code_verifier), entry.code_challenge)
