@@ -172,15 +172,6 @@ export function createAuthorizeRateLimiter(maxAttempts = 10, windowMs = 60_000) 
   };
 }
 
-export interface OAuthRouteHooks {
-  onAuthorizePage?: (info: {
-    pairingCode: string;
-    clientId: string;
-    clientName?: string;
-    hostname: string;
-  }) => void;
-}
-
 export function registerOAuthRoutes(
   app: Express,
   publicUrl: string,
@@ -268,23 +259,22 @@ export function registerOAuthRoutes(
     }
 
     const client = store.clients.get(client_id);
-    const hostname = new URL(redirect_uri).hostname;
-    hooks?.onAuthorizePage?.({
-      pairingCode: store.bootPairingCode,
-      clientId: client_id,
-      ...(client?.client_name ? { clientName: client.client_name } : {}),
-      hostname,
-    });
     res.type("html").send(
       renderAuthorizePage({
         clientId: client_id,
         redirectUri: redirect_uri,
         state,
         codeChallenge: code_challenge,
-        hostname,
+        hostname: new URL(redirect_uri).hostname,
         clientName: client?.client_name,
       })
     );
+    hooks?.onAuthorizePage?.({
+      pairingCode: store.bootPairingCode,
+      clientId: client_id,
+      ...(client?.client_name ? { clientName: client.client_name } : {}),
+      hostname: new URL(redirect_uri).hostname,
+    });
   });
 
   const authorizeLimiter = createAuthorizeRateLimiter();
@@ -404,4 +394,13 @@ export function createBearerAuthMiddleware(publicUrl: string, store: AuthStore) 
     session.lastUsedAt = new Date().toISOString();
     next();
   };
+}
+
+export interface OAuthRouteHooks {
+  onAuthorizePage?: (info: {
+    pairingCode: string;
+    clientId: string;
+    clientName?: string;
+    hostname: string;
+  }) => void;
 }
