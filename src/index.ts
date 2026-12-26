@@ -36,7 +36,11 @@ async function main() {
   const requestApproval = createTerminalApprovalGate(cfg, hotkeys);
 
   let keepAliveTimer: ReturnType<typeof setInterval> | null = null;
+  let httpServer: ReturnType<typeof app.listen> | null = null;
+  let cleanedUp = false;
   const cleanup = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
     if (keepAliveTimer) {
       clearInterval(keepAliveTimer);
       keepAliveTimer = null;
@@ -45,15 +49,18 @@ async function main() {
     processManager.stopAll();
     cfg.tunnel?.stop();
   };
+  const shutdown = (exitCode = 0) => {
+    cleanup();
+    if (httpServer && httpServer.listening) {
+      httpServer.close(() => process.exit(exitCode));
+      setTimeout(() => process.exit(exitCode), 3_000).unref();
+    } else {
+      process.exit(exitCode);
+    }
+  };
   process.on("exit", cleanup);
-  process.on("SIGINT", () => {
-    cleanup();
-    process.exit(0);
-  });
-  process.on("SIGTERM", () => {
-    cleanup();
-    process.exit(0);
-  });
+  process.on("SIGINT", () => shutdown(0));
+  process.on("SIGTERM", () => shutdown(0));
 
   const app = express();
   app.disable("x-powered-by");
@@ -92,7 +99,7 @@ async function main() {
     res.status(405).json({ error: "Method Not Allowed" });
   });
 
-  app.listen(cfg.port, "127.0.0.1", () => {
+  httpServer = app.listen(cfg.port, "127.0.0.1", () => {
     const wsList = [...cfg.workspaces.entries()]
       .map(([k, v]) => `  ${k}${k === cfg.defaultWorkspace ? " (default)" : ""}: ${v}`)
       .join("\n");
@@ -131,6 +138,17 @@ async function main() {
         : " (Ctrl+C to stop).";
       p.outro(`Ready for connections${hint}`);
     }
+  });
+
+  httpServer.on("error", (err: NodeJS.ErrnoException) => {
+    const code = err.code ?? "UNKNOWN";
+    if (code === "EADDRINUSE") {
+      console.error(`Failed to start: port ${cfg.port} on 127.0.0.1 is already in use (EADDRINUSE).`);
+    } else {
+      console.error(`Failed to start HTTP server (${code}): ${err.message}`);
+    }
+    cleanup();
+    process.exit(1);
   });
 }
 
