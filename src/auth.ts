@@ -330,6 +330,10 @@ export function applyOAuthSecurityHeaders(_req: Request, res: Response, next: Ne
   next();
 }
 
+export function createAuthorizeRateLimiter(maxAttempts = 10, windowMs = 60_000) {
+  return createIpRateLimiter(maxAttempts, windowMs, "html");
+}
+
 export function createIpRateLimiter(
   maxAttempts = 10,
   windowMs = 60_000,
@@ -385,10 +389,6 @@ export function createIpRateLimiter(
     entry.count += 1;
     next();
   };
-}
-
-export function createAuthorizeRateLimiter(maxAttempts = 10, windowMs = 60_000) {
-  return createIpRateLimiter(maxAttempts, windowMs, "html");
 }
 
 export function registerOAuthRoutes(app: Express, publicUrl: string, store: AuthStore): void {
