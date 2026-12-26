@@ -6,11 +6,13 @@ import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { computeCompactDiff, formatDiffForTerminal, formatDiffStats } from "./diff.ts";
 import {
+  assertSafeCommand,
   getEffectiveWorkspacePolicy,
   getWorkspaceRoot,
   isCommandInPresets,
   isReadOnlyGit,
   isSensitiveEnvFile,
+  moveFileToTrash,
   resolveExistingPath,
   resolveWritablePath,
 } from "./jail.ts";
@@ -385,6 +387,8 @@ export function createMcpServer(
         const t0 = Date.now();
         const startDir = await resolveExistingPath(cfg, workspace, dir);
         const root = getWorkspaceRoot(cfg, workspace);
+        const policy = getEffectiveWorkspacePolicy(cfg, workspace);
+        const blockSensitiveEnv = policy.mode !== "full";
         const initialMatcher = await loadInitialGitignore(root, startDir, cfg.respectGitignore);
         const includeFilter = compileIncludeFilter(include);
         const regex = isRegex ? new RegExp(pattern, "i") : null;
@@ -399,7 +403,7 @@ export function createMcpServer(
           filesOnly,
           contextLines,
           maxResults,
-          blockSensitiveEnv: cfg.mode !== "full",
+          blockSensitiveEnv,
           includeFilter,
         });
 
@@ -426,7 +430,7 @@ export function createMcpServer(
                 : matcher;
               await walk(full, childMatcher);
             } else if (e.isFile()) {
-              if (cfg.mode !== "full" && isSensitiveEnvFile(e.name)) continue;
+              if (blockSensitiveEnv && isSensitiveEnvFile(e.name)) continue;
               if (isBinaryExtension(e.name) || isNoisySearchFile(e.name)) continue;
               if (includeFilter && !includeFilter(relPosix)) continue;
 
@@ -685,6 +689,9 @@ export function createMcpServer(
         const target = await resolveWritablePath(cfg, workspace, filePath);
         const current = await fs.readFile(target, "utf8");
         const { updated, totalReplacements } = applyEditsToContent(current, editList);
+        if (Buffer.byteLength(updated, "utf8") > MAX_FILE_BYTES) {
+          throw new Error(`Edit exceeds ${MAX_FILE_BYTES} byte limit.`);
+        }
         const diff = computeCompactDiff(current, updated);
         const diffStats = formatDiffStats(diff);
         const diffPreview = formatDiffForTerminal(diff);
@@ -709,13 +716,14 @@ export function createMcpServer(
     );
   }
 
-  // 7. delete_file
+  // 7. delete_file (recoverable soft-delete to ~/.local-dev-mcp/trash)
   if (isToolEnabled("delete_file")) {
     server.registerTool(
       "delete_file",
       {
         title: "Delete file",
-        description: "Delete a single file.",
+        description:
+          "Move a single file to recoverable trash (~/.local-dev-mcp/trash) instead of permanently deleting it.",
         inputSchema: z.object({
           workspace: workspaceField,
           filePath: z.string(),
@@ -725,10 +733,16 @@ export function createMcpServer(
       async ({ workspace, filePath }) => {
         const t0 = Date.now();
         const target = await resolveWritablePath(cfg, workspace, filePath);
+        const stat = await fs.lstat(target);
+        if (!stat.isFile()) {
+          throw new Error("Refusing to delete: target is not a regular file.");
+        }
         await requireWriteApproval("delete_file", `delete_file ${filePath}`, undefined, workspace);
-        await fs.unlink(target);
-        logActivity(cfg, "delete_file", filePath, t0);
-        return { content: [{ type: "text", text: `Deleted ${filePath}` }] };
+        const wsName = workspace || cfg.defaultWorkspace;
+        const wsRoot = getWorkspaceRoot(cfg, workspace);
+        const trashDest = await moveFileToTrash(target, wsRoot, wsName, cfg.trashDir);
+        logActivity(cfg, "delete_file", `${filePath} -> trash`, t0);
+        return { content: [{ type: "text", text: `Moved ${filePath} to recoverable trash: ${trashDest}` }] };
       }
     );
   }
@@ -751,6 +765,24 @@ export function createMcpServer(
         const t0 = Date.now();
         const src = await resolveWritablePath(cfg, workspace, fromPath);
         const dst = await resolveWritablePath(cfg, workspace, toPath);
+        const srcStat = await fs.lstat(src);
+        if (!srcStat.isFile()) {
+          throw new Error("Refusing to move: source is not a regular file.");
+        }
+        const isCaseOnlyRename =
+          process.platform === "win32" && src.toLowerCase() === dst.toLowerCase() && src !== dst;
+        if (!isCaseOnlyRename) {
+          let dstExists = false;
+          try {
+            await fs.lstat(dst);
+            dstExists = true;
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+          }
+          if (dstExists) {
+            throw new Error(`Refusing to overwrite existing path "${toPath}". Delete or edit it explicitly first.`);
+          }
+        }
         await requireWriteApproval("move_file", `move_file ${fromPath} -> ${toPath}`, undefined, workspace);
         await fs.mkdir(path.dirname(dst), { recursive: true });
         await fs.rename(src, dst);
@@ -769,8 +801,8 @@ export function createMcpServer(
         description: "Run a workspace command (mode: review/auto/turbo/full).",
         inputSchema: z.object({
           workspace: workspaceField,
-          command: z.string().describe("Executable (or shell command in turbo/full)"),
-          args: z.array(z.string()).default([]).describe("Arguments"),
+          command: z.string().describe("Executable (or shell command in turbo/full when args is empty)"),
+          args: z.array(z.string()).default([]).describe("Arguments (passed directly without shell parsing)"),
           cwd: z.string().default(".").describe("Working directory"),
           timeoutMs: z
             .number()
@@ -785,10 +817,13 @@ export function createMcpServer(
       async ({ workspace, command, args, cwd, timeoutMs }) => {
         const t0 = Date.now();
         const effectiveTimeout = timeoutMs ?? CMD_TIMEOUT_MS;
+        const workspaceRoot = getWorkspaceRoot(cfg, workspace);
         const safeCwd = await resolveExistingPath(cfg, workspace, cwd);
         const displayCmd = [command, ...args].join(" ");
         const policy = getEffectiveWorkspacePolicy(cfg, workspace);
         const safeEnv = buildSafeEnv(policy.mode, cfg.stripAnsi);
+
+        assertSafeCommand(command, args, safeCwd, workspaceRoot, policy.mode);
 
         if (policy.mode === "review") {
           if (!isReadOnlyGit(command, args)) {
@@ -803,9 +838,9 @@ export function createMcpServer(
         }
 
         try {
-          const useShell = policy.mode === "turbo" || policy.mode === "full";
+          const useShell = (policy.mode === "turbo" || policy.mode === "full") && args.length === 0;
           const { stdout, stderr } = useShell
-            ? await execAsync(displayCmd, {
+            ? await execAsync(command, {
                 cwd: safeCwd,
                 timeout: effectiveTimeout,
                 maxBuffer: 512 * 1024,
@@ -892,10 +927,13 @@ export function createMcpServer(
       },
       async ({ workspace, command, args, cwd }) => {
         const t0 = Date.now();
+        const workspaceRoot = getWorkspaceRoot(cfg, workspace);
         const safeCwd = await resolveExistingPath(cfg, workspace, cwd);
         const displayCmd = [command, ...args].join(" ");
         const policy = getEffectiveWorkspacePolicy(cfg, workspace);
         const safeEnv = buildSafeEnv(policy.mode, cfg.stripAnsi);
+
+        assertSafeCommand(command, args, safeCwd, workspaceRoot, policy.mode);
 
         if (policy.mode === "review") {
           const ok = await requestApproval(`cmd:${command}`, `start_process: ${displayCmd}`);
@@ -907,7 +945,7 @@ export function createMcpServer(
           }
         }
 
-        const useShell = policy.mode === "turbo" || policy.mode === "full";
+        const useShell = (policy.mode === "turbo" || policy.mode === "full") && args.length === 0;
         const info = processManager.start(command, args, safeCwd, safeEnv, useShell);
         logActivity(cfg, "start_process", `${info.id} ${displayCmd.slice(0, 60)}`, t0, `pid ${info.pid ?? "?"}`);
         return {

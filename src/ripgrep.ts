@@ -67,7 +67,7 @@ function buildRgArgs(opts: RipgrepSearchOptions): string[] {
     args.push(`--glob=!${file}`);
   }
   if (opts.blockSensitiveEnv) {
-    args.push("--glob=!.env", "--glob=!.env.*");
+    args.push("--glob=!.env", "--glob=!.env.*", "--glob=!.mcp-tokens.json");
   }
 
   if (opts.filesOnly) {

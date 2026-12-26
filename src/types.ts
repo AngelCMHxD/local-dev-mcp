@@ -109,6 +109,7 @@ export interface RuntimeConfig extends OptimizationConfig {
   customPresets?: CustomPresetsMap;
   browserPrompts: boolean;
   headless: boolean;
+  trashDir?: string;
   tunnel?: { provider: TunnelProvider; stop: () => void };
 }
 
