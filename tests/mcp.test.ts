@@ -7,6 +7,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/server";
 import {
   AuthStore,
   createBearerAuthMiddleware,
+  extractClientIp,
   isValidRedirectUri,
   registerOAuthRoutes,
   safeEqual,
@@ -190,6 +191,27 @@ describe("folder jail", () => {
 
     const fullEnv = await resolveExistingPath(makeCfg("full"), "main", ".env");
     expect(fullEnv).toBe(path.join(workspaceDir, ".env"));
+  });
+
+  test("blocks reading and writing internal MCP state files (.mcp-tokens.json, .mcp-config.json)", async () => {
+    await fs.writeFile(path.join(workspaceDir, ".mcp-tokens.json"), '{"sessions":[]}');
+    await fs.writeFile(path.join(workspaceDir, ".mcp-config.json"), '{"mode":"auto"}');
+
+    await expect(resolveExistingPath(makeCfg(), "main", ".mcp-tokens.json")).rejects.toThrow(
+      "internal MCP state files is blocked"
+    );
+    await expect(resolveExistingPath(makeCfg(), "main", ".mcp-config.json")).rejects.toThrow(
+      "internal MCP state files is blocked"
+    );
+    await expect(resolveWritablePath(makeCfg(), "main", ".mcp-tokens.json")).rejects.toThrow(
+      "internal MCP state files is blocked"
+    );
+    await expect(resolveWritablePath(makeCfg(), "main", ".mcp-config.json")).rejects.toThrow(
+      "internal MCP state files is blocked"
+    );
+
+    const fullTokens = await resolveExistingPath(makeCfg("full"), "main", ".mcp-tokens.json");
+    expect(fullTokens).toBe(path.join(workspaceDir, ".mcp-tokens.json"));
   });
 
   test("full mode bypasses jail", async () => {
@@ -1026,14 +1048,22 @@ describe("OAuth HTTP integration", () => {
       );
       expect(badGet.status).toBe(400);
 
-      // 4. GET /authorize renders form for valid client
+      // 4. GET /authorize renders form with CSRF token and security headers
       const okGet = await fetch(
         `${base}/authorize?client_id=${client_id}&redirect_uri=${encodeURIComponent(redirectUri)}&state=xyz&code_challenge=${challenge}&code_challenge_method=S256`
       );
       expect(okGet.status).toBe(200);
+      expect(okGet.headers.get("x-frame-options")).toBe("DENY");
+      expect(okGet.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+      expect(okGet.headers.get("cache-control")).toBe("no-store");
+      expect(okGet.headers.get("referrer-policy")).toBe("no-referrer");
+      const okGetHtml = await okGet.text();
+      const extractCsrf = (html: string) => /name="csrf_token" value="([^"]+)"/.exec(html)?.[1] ?? "";
+      const csrf1 = extractCsrf(okGetHtml);
+      expect(csrf1.length).toBeGreaterThan(10);
 
-      // 5. POST /authorize rejects wrong pairing code
-      const wrongCode = await fetch(`${base}/authorize`, {
+      // 4b. POST /authorize without CSRF token is rejected and does NOT consume pairing failures
+      const noCsrf = await fetch(`${base}/authorize`, {
         method: "POST",
         headers: { "content-type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({
@@ -1045,9 +1075,33 @@ describe("OAuth HTTP integration", () => {
         }),
         redirect: "manual",
       });
+      expect(noCsrf.status).toBe(403);
+      expect(await noCsrf.text()).toContain("Invalid or expired form session");
+
+      // 5. POST /authorize rejects wrong pairing code (with valid CSRF token)
+      const wrongCode = await fetch(`${base}/authorize`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          client_id,
+          redirect_uri: redirectUri,
+          state: "xyz",
+          code_challenge: challenge,
+          csrf_token: csrf1,
+          pairing_code: "wrong-code",
+        }),
+        redirect: "manual",
+      });
       expect(wrongCode.status).toBe(403);
 
-      // 6. POST /authorize succeeds with valid pairing code
+      // Fetch a fresh CSRF token since csrf1 was single-use
+      const okGet2 = await fetch(
+        `${base}/authorize?client_id=${client_id}&redirect_uri=${encodeURIComponent(redirectUri)}&state=xyz&code_challenge=${challenge}&code_challenge_method=S256`
+      );
+      const csrf2 = extractCsrf(await okGet2.text());
+      expect(csrf2).not.toBe(csrf1);
+
+      // 6. POST /authorize succeeds with valid pairing code + CSRF token
       const okAuth = await fetch(`${base}/authorize`, {
         method: "POST",
         headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -1056,6 +1110,7 @@ describe("OAuth HTTP integration", () => {
           redirect_uri: redirectUri,
           state: "xyz",
           code_challenge: challenge,
+          csrf_token: csrf2,
           pairing_code: pairingCode,
         }),
         redirect: "manual",
@@ -1143,5 +1198,106 @@ describe("OAuth HTTP integration", () => {
     expect(errHtml).toContain("HTTP 403");
     expect(errHtml).not.toContain("<now>");
     expect(errHtml).toContain("Bad &#38; wrong");
+  });
+
+  test("extractClientIp prefers cf-connecting-ip and right-most x-forwarded-for", () => {
+    expect(
+      extractClientIp({
+        headers: { "cf-connecting-ip": "203.0.113.9", "x-forwarded-for": "1.2.3.4, 5.6.7.8" },
+        ip: "127.0.0.1",
+        socket: { remoteAddress: "127.0.0.1" } as any,
+      })
+    ).toBe("203.0.113.9");
+
+    // Spoofed left-most entry must be ignored in favor of proxy-appended right-most entry
+    expect(
+      extractClientIp({
+        headers: { "x-forwarded-for": "spoofed.1.2.3, 198.51.100.42" },
+        ip: "127.0.0.1",
+        socket: { remoteAddress: "127.0.0.1" } as any,
+      })
+    ).toBe("198.51.100.42");
+
+    expect(
+      extractClientIp({
+        headers: {},
+        ip: "127.0.0.1",
+        socket: { remoteAddress: "::1" } as any,
+      })
+    ).toBe("127.0.0.1");
+  });
+
+  test("pairing code expires after TTL and refresh tokens expire after refreshExpMs", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "mcp-auth-ttl-"));
+    const store = new AuthStore(path.join(tmpDir, "tokens.json"));
+
+    try {
+      const code = store.mintPairingCode(5_000, 1_000);
+      expect(store.hasActivePairingCode(5_999)).toBe(true);
+      expect(store.hasActivePairingCode(6_000)).toBe(false);
+      expect(store.bootPairingCode).toBeNull();
+
+      const code2 = store.mintPairingCode(5_000, 1_000);
+      const expiredRes = store.consumePairingCode(code2, 7_000);
+      expect(expiredRes).toEqual({ ok: false, expired: true });
+      expect(code).not.toBe(code2);
+
+      // Client registration cap evicts idle clients without active sessions
+      const activeClientId = store.registerClient({ redirect_uris: ["https://active.test/cb"] })!;
+      const issued = store.issueSessionTokens(activeClientId, undefined, 10_000);
+      for (let i = 0; i < AuthStore.MAX_REGISTERED_CLIENTS + 5; i++) {
+        const id = store.registerClient({ redirect_uris: [`https://idle-${i}.test/cb`] });
+        expect(id).toBeTruthy();
+      }
+      expect(store.clients.size).toBeLessThanOrEqual(AuthStore.MAX_REGISTERED_CLIENTS);
+      expect(store.clients.has(activeClientId)).toBe(true);
+
+      // Expired refresh token is rejected by /token and prunes the session
+      const session = store.findSessionByRefreshToken(issued.refresh_token)!;
+      session.refreshExpMs = Date.now() - 1_000;
+
+      const app = express();
+      app.use(express.json());
+      app.use(express.urlencoded({ extended: false }));
+      registerOAuthRoutes(app, "https://mcp.example.test", store);
+
+      const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+        const s = app.listen(0, "127.0.0.1", () => resolve(s));
+      });
+      const addr = server.address();
+      const base = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+      try {
+        const res = await fetch(`${base}/token`, {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            grant_type: "refresh_token",
+            client_id: activeClientId,
+            refresh_token: issued.refresh_token,
+          }),
+        });
+        expect(res.status).toBe(400);
+        expect(store.sessions.has(session.id)).toBe(false);
+
+        // POST /register enforces rate limiting
+        let sawRegister429 = false;
+        for (let i = 0; i < 12; i++) {
+          const r = await fetch(`${base}/register`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ redirect_uris: ["https://client.example.test/cb"] }),
+          });
+          if (r.status === 429) {
+            sawRegister429 = true;
+            break;
+          }
+        }
+        expect(sawRegister429).toBe(true);
+      } finally {
+        server.close();
+      }
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

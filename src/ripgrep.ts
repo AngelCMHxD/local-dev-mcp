@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import path from "node:path";
 import { promisify } from "node:util";
-import { isSensitiveEnvFile } from "./jail.ts";
+import { isSensitiveEnvFile, isSensitiveMcpStateFile } from "./jail.ts";
 import { isBinaryExtension, isNoisySearchFile } from "./optimize.ts";
 import { IGNORED_DIRS, IGNORED_SEARCH_FILES, MAX_FILE_BYTES, type ExecError } from "./types.ts";
 
@@ -67,7 +67,7 @@ function buildRgArgs(opts: RipgrepSearchOptions): string[] {
     args.push(`--glob=!${file}`);
   }
   if (opts.blockSensitiveEnv) {
-    args.push("--glob=!.env", "--glob=!.env.*");
+    args.push("--glob=!.env", "--glob=!.env.*", "--glob=!.mcp-tokens.json", "--glob=!.mcp-config.json");
   }
 
   if (opts.filesOnly) {
@@ -125,7 +125,7 @@ export async function searchWithRipgrep(opts: RipgrepSearchOptions): Promise<Rip
 
       const absPath = path.resolve(opts.startDir, matchedRel);
       const base = path.basename(absPath);
-      if (opts.blockSensitiveEnv && isSensitiveEnvFile(base)) continue;
+      if (opts.blockSensitiveEnv && (isSensitiveEnvFile(base) || isSensitiveMcpStateFile(base))) continue;
       if (isBinaryExtension(base) || isNoisySearchFile(base)) continue;
 
       const relPosix = path.relative(opts.root, absPath).replace(/\\/g, "/");
@@ -159,7 +159,7 @@ export async function searchWithRipgrep(opts: RipgrepSearchOptions): Promise<Rip
 
     const absPath = path.resolve(opts.startDir, rawPath);
     const base = path.basename(absPath);
-    if (opts.blockSensitiveEnv && isSensitiveEnvFile(base)) continue;
+    if (opts.blockSensitiveEnv && (isSensitiveEnvFile(base) || isSensitiveMcpStateFile(base))) continue;
     if (isBinaryExtension(base) || isNoisySearchFile(base)) continue;
 
     const relPosix = path.relative(opts.root, absPath).replace(/\\/g, "/");
