@@ -593,7 +593,9 @@ export function registerOAuthRoutes(
     res.redirect(302, redirect.toString());
   });
 
-  app.post("/token", applyOAuthSecurityHeaders, (req: Request, res: Response) => {
+  const tokenLimiter = createIpRateLimiter(30, 60_000, "json");
+
+  app.post("/token", applyOAuthSecurityHeaders, tokenLimiter, (req: Request, res: Response) => {
     const grant_type = asString(req.body?.grant_type);
     const client_id = extractTokenClientId(req);
     const code = asString(req.body?.code);

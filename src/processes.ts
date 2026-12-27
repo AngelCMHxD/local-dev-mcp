@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 
 const MAX_PROC_BUFFER_CHARS = 128 * 1024;
+const DEFAULT_MAX_EXITED_PROCS = 32;
 
 export interface ManagedProcessInfo {
   id: string;
@@ -27,11 +28,36 @@ interface ManagedProcessEntry extends ManagedProcessInfo {
   totalChars: number;
   /** Absolute stream offset after the previous readOutput() call. */
   readCursor: number;
+  /** Epoch ms when the process exited (used for bounded history pruning). */
+  exitedAt: number | null;
 }
 
-function terminateProcess(entry: ManagedProcessEntry): void {
+export function terminateProcessEntry(
+  entry: Pick<ManagedProcessEntry, "running" | "pid" | "detachedGroup" | "child">,
+  platform: NodeJS.Platform = process.platform
+): void {
   if (!entry.running) return;
-  if (entry.detachedGroup && entry.pid && process.platform !== "win32") {
+  if (platform === "win32" && entry.pid) {
+    try {
+      // Kill the entire Windows process tree so cmd.exe / shell-spawned children don't leak
+      const killer = spawn("taskkill", ["/PID", String(entry.pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      killer.once("error", () => {
+        try {
+          entry.child.kill("SIGTERM");
+        } catch {
+          // ignore
+        }
+      });
+      killer.unref();
+      return;
+    } catch {
+      // Fall back to direct child kill
+    }
+  }
+  if (entry.detachedGroup && entry.pid && platform !== "win32") {
     try {
       // Negative PID targets the entire POSIX process group so shell children don't leak
       process.kill(-entry.pid, "SIGTERM");
@@ -49,6 +75,11 @@ function terminateProcess(entry: ManagedProcessEntry): void {
 
 export class ProcessManager {
   private readonly procs = new Map<string, ManagedProcessEntry>();
+  private readonly maxExitedProcs: number;
+
+  constructor(maxExitedProcs = DEFAULT_MAX_EXITED_PROCS) {
+    this.maxExitedProcs = Math.max(0, maxExitedProcs);
+  }
 
   start(
     command: string,
@@ -91,6 +122,7 @@ export class ProcessManager {
       buffer: "",
       totalChars: 0,
       readCursor: 0,
+      exitedAt: null,
     };
 
     const append = (chunk: Buffer, prefix = "") => {
@@ -109,16 +141,21 @@ export class ProcessManager {
       entry.running = false;
       entry.exitCode = code;
       entry.signal = signal;
+      entry.exitedAt = Date.now();
+      this.pruneExited();
     });
 
     child.once("error", (err) => {
       entry.running = false;
+      entry.exitedAt = Date.now();
       const msg = `\n[error] ${err.message}`;
       entry.buffer += msg;
       entry.totalChars += msg.length;
+      this.pruneExited();
     });
 
     this.procs.set(id, entry);
+    this.pruneExited();
     return this.toInfo(entry);
   }
 
@@ -164,13 +201,26 @@ export class ProcessManager {
     if (!entry) {
       throw new Error(`Unknown process "${id}".`);
     }
-    terminateProcess(entry);
+    terminateProcessEntry(entry);
     return this.toInfo(entry);
   }
 
   stopAll(): void {
     for (const entry of this.procs.values()) {
-      terminateProcess(entry);
+      terminateProcessEntry(entry);
+    }
+  }
+
+  private pruneExited(): void {
+    const exited: ManagedProcessEntry[] = [];
+    for (const entry of this.procs.values()) {
+      if (!entry.running) exited.push(entry);
+    }
+    if (exited.length <= this.maxExitedProcs) return;
+    exited.sort((a, b) => (a.exitedAt ?? 0) - (b.exitedAt ?? 0));
+    const excess = exited.length - this.maxExitedProcs;
+    for (let i = 0; i < excess; i++) {
+      this.procs.delete(exited[i]!.id);
     }
   }
 

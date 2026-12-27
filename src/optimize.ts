@@ -668,6 +668,15 @@ const COMMON_SAFE_ENV_KEYS = [
   "LC_ALL",
 ] as const;
 
+const LINUX_SAFE_ENV_KEYS = [
+  "DISPLAY",
+  "WAYLAND_DISPLAY",
+  "XDG_RUNTIME_DIR",
+  "XDG_DATA_HOME",
+  "XDG_STATE_HOME",
+  "DBUS_SESSION_BUS_ADDRESS",
+] as const;
+
 const WINDOWS_SAFE_ENV_KEYS = [
   "USERPROFILE",
   "HOMEDRIVE",
@@ -703,7 +712,11 @@ export function buildSafeEnv(
     if (sourceEnv[key]) safe[key] = sourceEnv[key];
   }
 
-  if (platform === "win32") {
+  if (platform === "linux") {
+    for (const key of LINUX_SAFE_ENV_KEYS) {
+      if (sourceEnv[key]) safe[key] = sourceEnv[key];
+    }
+  } else if (platform === "win32") {
     for (const key of WINDOWS_SAFE_ENV_KEYS) {
       if (sourceEnv[key]) safe[key] = sourceEnv[key];
     }

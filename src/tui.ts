@@ -27,6 +27,29 @@ import {
   type TunnelProvider,
 } from "./types.ts";
 
+const VALID_PERMISSION_MODES = new Set<PermissionMode>(["review", "auto", "turbo", "full"]);
+
+export function parsePermissionMode(raw: unknown, fallback: PermissionMode = "auto"): PermissionMode {
+  if (raw === undefined || raw === null || raw === "") return fallback;
+  const normalized = String(raw).trim().toLowerCase();
+  if (VALID_PERMISSION_MODES.has(normalized as PermissionMode)) {
+    return normalized as PermissionMode;
+  }
+  throw new Error(`Invalid mode "${raw}". Use review, auto, turbo, or full.`);
+}
+
+export function parsePort(raw: unknown, fallback = 3456): number {
+  if (raw === undefined || raw === null || raw === "") return fallback;
+  if (typeof raw === "boolean") {
+    throw new Error(`Invalid port "${raw}". Expected an integer between 1 and 65535.`);
+  }
+  const n = typeof raw === "number" ? raw : Number(String(raw).trim());
+  if (!Number.isInteger(n) || n < 1 || n > 65535) {
+    throw new Error(`Invalid port "${raw}". Expected an integer between 1 and 65535.`);
+  }
+  return n;
+}
+
 function abortIfCancelled<T>(val: T): Exclude<T, symbol> {
   if (p.isCancel(val)) {
     p.cancel("Setup cancelled.");
@@ -47,7 +70,13 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
   const headless = Boolean(flags.yes || process.env.MCP_HEADLESS === "1");
   const useConfigFlag = Boolean(flags["use-config"]);
   let browserPrompts = Boolean(flags.browserPrompts || process.env.MCP_BROWSER_PROMPTS === "1");
-  let port = Number(flags.port ?? process.env.PORT ?? saved.port ?? 3456);
+  let port: number;
+  try {
+    port = parsePort(flags.port ?? process.env.PORT ?? saved.port, 3456);
+  } catch (err) {
+    console.error((err as Error).message);
+    process.exit(1);
+  }
   const tunnelProvider = parseTunnelProvider(flags.tunnel ?? process.env.MCP_TUNNEL ?? saved.tunnel);
 
   store.load();
@@ -79,9 +108,11 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
         process.cwd()
     );
     const workspaces = parseWorkspaces(rawWorkspaces);
-    const mode = String(flags.mode ?? process.env.MCP_MODE ?? saved.mode ?? "auto") as PermissionMode;
-    if (!["review", "auto", "turbo", "full"].includes(mode)) {
-      console.error(`Invalid mode "${mode}". Use review, auto, turbo, or full.`);
+    let mode: PermissionMode;
+    try {
+      mode = parsePermissionMode(flags.mode ?? process.env.MCP_MODE ?? saved.mode, "auto");
+    } catch (err) {
+      console.error((err as Error).message);
       process.exit(1);
     }
     if (mode === "full" && !flags.unsafe && process.env.MCP_UNSAFE !== "1") {
@@ -146,59 +177,71 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
     }
 
     if (bootChoice === "start") {
-      let tunnel: TunnelHandle | undefined;
-      let publicUrl = String(flags.url ?? process.env.PUBLIC_URL ?? "").replace(/\/+$/, "");
-      if (!publicUrl && tunnelProvider) {
-        const spinner = p.spinner();
-        spinner.start(`Starting ${tunnelProvider} tunnel on port ${port}...`);
-        try {
-          tunnel = await startTunnel(tunnelProvider, port);
-          publicUrl = tunnel.url;
-          spinner.stop(`Tunnel ready: ${publicUrl}`);
-        } catch (err) {
-          spinner.stop(`Failed to start ${tunnelProvider} tunnel.`);
-          throw err;
+      let activeMode: PermissionMode | null = null;
+      try {
+        activeMode = parsePermissionMode(flags.mode ?? process.env.MCP_MODE ?? saved.mode, "auto");
+      } catch (err) {
+        if (useConfigFlag) {
+          console.error((err as Error).message);
+          process.exit(1);
         }
+        p.log.warn(`${(err as Error).message} — launching setup prompts.`);
       }
-      if (!publicUrl) {
-        publicUrl = String(saved.publicUrl ?? "").replace(/\/+$/, "");
-      }
-      if (publicUrl) {
-        const rawWs = String(
-          flags.workspaces ??
-            process.env.WORKSPACE_ROOTS ??
-            process.env.WORKSPACE_ROOT ??
-            saved.workspaces ??
-            process.cwd()
-        );
-        const ws = parseWorkspaces(rawWs);
-        const activeMode = String(flags.mode ?? process.env.MCP_MODE ?? saved.mode ?? "auto") as PermissionMode;
-        const defaultPresets = saved.presets?.join(",") ?? "git-read,pkg-run,linters";
-        const activePresets = new Set(
-          String(process.env.MCP_PRESETS ?? defaultPresets)
-            .split(",")
-            .map((s) => s.trim())
-            .filter(Boolean) as CommandPreset[]
-        );
-        if (store.sessions.size === 0 || process.env.MCP_FORCE_PAIR === "1") {
-          store.mintPairingCode();
+
+      if (activeMode) {
+        let tunnel: TunnelHandle | undefined;
+        let publicUrl = String(flags.url ?? process.env.PUBLIC_URL ?? "").replace(/\/+$/, "");
+        if (!publicUrl && tunnelProvider) {
+          const spinner = p.spinner();
+          spinner.start(`Starting ${tunnelProvider} tunnel on port ${port}...`);
+          try {
+            tunnel = await startTunnel(tunnelProvider, port);
+            publicUrl = tunnel.url;
+            spinner.stop(`Tunnel ready: ${publicUrl}`);
+          } catch (err) {
+            spinner.stop(`Failed to start ${tunnelProvider} tunnel.`);
+            throw err;
+          }
         }
-        return {
-          port,
-          publicUrl,
-          workspaces: ws,
-          ...(saved.workspaceOverrides ? { workspaceOverrides: saved.workspaceOverrides } : {}),
-          defaultWorkspace: ws.keys().next().value as string,
-          mode: activeMode,
-          presets: activePresets,
-          customPresets: saved.customPresets ?? {},
-          browserPrompts,
-          headless: false,
-          ...(tunnel ? { tunnel: { provider: tunnel.provider, stop: tunnel.stop } } : {}),
-          ...opt,
-        };
+        if (!publicUrl) {
+          publicUrl = String(saved.publicUrl ?? "").replace(/\/+$/, "");
+        }
+        if (publicUrl) {
+          const rawWs = String(
+            flags.workspaces ??
+              process.env.WORKSPACE_ROOTS ??
+              process.env.WORKSPACE_ROOT ??
+              saved.workspaces ??
+              process.cwd()
+          );
+          const ws = parseWorkspaces(rawWs);
+          const defaultPresets = saved.presets?.join(",") ?? "git-read,pkg-run,linters";
+          const activePresets = new Set(
+            String(process.env.MCP_PRESETS ?? defaultPresets)
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean) as CommandPreset[]
+          );
+          if (store.sessions.size === 0 || process.env.MCP_FORCE_PAIR === "1") {
+            store.mintPairingCode();
+          }
+          return {
+            port,
+            publicUrl,
+            workspaces: ws,
+            ...(saved.workspaceOverrides ? { workspaceOverrides: saved.workspaceOverrides } : {}),
+            defaultWorkspace: ws.keys().next().value as string,
+            mode: activeMode,
+            presets: activePresets,
+            customPresets: saved.customPresets ?? {},
+            browserPrompts,
+            headless: false,
+            ...(tunnel ? { tunnel: { provider: tunnel.provider, stop: tunnel.stop } } : {}),
+            ...opt,
+          };
+        }
+        p.log.warn(`${configFileName} is missing publicUrl/tunnel — launching setup prompts.`);
       }
-      p.log.warn(`${configFileName} is missing publicUrl/tunnel — launching setup prompts.`);
     }
   }
 
@@ -355,10 +398,16 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
   }
 
   // 4. Permission Mode
+  let initialMode: PermissionMode = "auto";
+  try {
+    initialMode = parsePermissionMode(flags.mode ?? process.env.MCP_MODE ?? saved.mode, "auto");
+  } catch {
+    initialMode = "auto";
+  }
   let mode = abortIfCancelled(
     await p.select<PermissionMode>({
       message: "Select permission mode:",
-      initialValue: (flags.mode as PermissionMode) ?? saved.mode ?? "auto",
+      initialValue: initialMode,
       options: [
         {
           value: "review",
@@ -500,7 +549,7 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
 
     const disabledChoices = abortIfCancelled(
       await p.autocompleteMultiselect<string>({
-        message: "Disable any tools? (Leave empty to keep all 13 enabled)",
+        message: `Disable any tools? (Leave empty to keep all ${ALL_TOOL_NAMES.length} enabled)`,
         placeholder: "Type to filter tools...",
         maxItems: 10,
         initialValues: [...opt.disabledTools],
@@ -613,7 +662,35 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
 export interface HotkeyController {
   pause: () => void;
   resume: () => void;
+  withPrompt: <T>(fn: () => Promise<T>) => Promise<T>;
   dispose: () => void;
+}
+
+export function createTerminalPromptLock(hooks?: { pause?: () => void; resume?: () => void }) {
+  let queue: Promise<void> = Promise.resolve();
+
+  return async function withPrompt<T>(fn: () => Promise<T>): Promise<T> {
+    let result!: T;
+    let error: unknown;
+    let hasError = false;
+
+    const run = async () => {
+      hooks?.pause?.();
+      try {
+        result = await fn();
+      } catch (err) {
+        error = err;
+        hasError = true;
+      } finally {
+        hooks?.resume?.();
+      }
+    };
+
+    queue = queue.then(run, run);
+    await queue;
+    if (hasError) throw error;
+    return result;
+  };
 }
 
 const MODE_CYCLE: PermissionMode[] = ["review", "auto", "turbo"];
@@ -625,11 +702,12 @@ export function cyclePermissionMode(current: PermissionMode): PermissionMode {
 }
 
 export function attachRuntimeHotkeys(cfg: RuntimeConfig, store?: AuthStore): HotkeyController {
+  const noopWithPrompt = createTerminalPromptLock();
   if (cfg.headless || !process.stdin.isTTY) {
-    return { pause: () => {}, resume: () => {}, dispose: () => {} };
+    return { pause: () => {}, resume: () => {}, withPrompt: noopWithPrompt, dispose: () => {} };
   }
 
-  let paused = false;
+  let pauseDepth = 0;
   let disposed = false;
   let prompting = false;
   let prevSafeMode: PermissionMode = cfg.mode === "full" ? "turbo" : cfg.mode;
@@ -638,8 +716,50 @@ export function attachRuntimeHotkeys(cfg: RuntimeConfig, store?: AuthStore): Hot
     console.log(process.stdout.isTTY ? `\x1b[2m${text}\x1b[0m` : text);
   };
 
-  const onData = (chunk: Buffer) => {
+  const applyRaw = (enable: boolean) => {
+    if (!process.stdin.isTTY) return;
+    try {
+      process.stdin.setRawMode(enable);
+    } catch {
+      // ignore if terminal does not support raw mode
+    }
+  };
+
+  const start = () => {
+    process.stdin.on("data", onData);
+    process.stdin.resume();
+    applyRaw(true);
+  };
+
+  const pause = () => {
+    if (disposed) return;
+    pauseDepth += 1;
+    if (pauseDepth === 1) {
+      process.stdin.off("data", onData);
+      applyRaw(false);
+    }
+  };
+
+  const resume = () => {
+    if (disposed || pauseDepth === 0) return;
+    pauseDepth -= 1;
+    if (pauseDepth === 0) {
+      start();
+    }
+  };
+
+  const withPrompt = createTerminalPromptLock({ pause, resume });
+
+  const runHotkeyPrompt = (fn: () => Promise<void>) => {
     if (prompting) return;
+    prompting = true;
+    void withPrompt(fn).finally(() => {
+      prompting = false;
+    });
+  };
+
+  const onData = (chunk: Buffer) => {
+    if (prompting || pauseDepth > 0) return;
     const key = chunk.toString("utf8");
     if (key === "\u0003") {
       dispose();
@@ -663,26 +783,19 @@ export function attachRuntimeHotkeys(cfg: RuntimeConfig, store?: AuthStore): Hot
         logHotkey(`[mode: ${cfg.mode.toUpperCase()} (full access disabled)]`);
         return;
       }
-      prompting = true;
-      pause();
-      void (async () => {
-        try {
-          const confirmed = await p.confirm({
-            message: "⚠ FULL ACCESS disables the folder jail and allows arbitrary commands anywhere on disk. Enable?",
-            initialValue: false,
-          });
-          if (!p.isCancel(confirmed) && confirmed) {
-            prevSafeMode = cfg.mode;
-            cfg.mode = "full";
-            p.log.warn("Mode switched to FULL (unrestricted access). Press 'f' or 'm' to exit.");
-          } else {
-            logHotkey(`[stayed in ${cfg.mode.toUpperCase()} mode]`);
-          }
-        } finally {
-          prompting = false;
-          resume();
+      runHotkeyPrompt(async () => {
+        const confirmed = await p.confirm({
+          message: "⚠ FULL ACCESS disables the folder jail and allows arbitrary commands anywhere on disk. Enable?",
+          initialValue: false,
+        });
+        if (!p.isCancel(confirmed) && confirmed) {
+          prevSafeMode = cfg.mode;
+          cfg.mode = "full";
+          p.log.warn("Mode switched to FULL (unrestricted access). Press 'f' or 'm' to exit.");
+        } else {
+          logHotkey(`[stayed in ${cfg.mode.toUpperCase()} mode]`);
         }
-      })();
+      });
       return;
     }
     if (key === "c" || key === "C") {
@@ -704,145 +817,103 @@ export function attachRuntimeHotkeys(cfg: RuntimeConfig, store?: AuthStore): Hot
         logHotkey("[no active OAuth sessions]");
         return;
       }
-      prompting = true;
-      pause();
-      void (async () => {
-        try {
-          const toRevoke = await p.multiselect({
-            message: `Select OAuth session(s) to REVOKE (space to toggle, enter to confirm):`,
-            required: false,
-            options: [...store.sessions.values()].map((s) => ({
-              value: s.id,
-              label: `${s.id} (created ${s.createdAt.slice(0, 16).replace("T", " ")})`,
-              hint: `last used ${s.lastUsedAt.slice(0, 16).replace("T", " ")}`,
-            })),
-          });
-          if (!p.isCancel(toRevoke) && toRevoke.length > 0) {
-            for (const id of toRevoke) store.sessions.delete(id);
-            store.save();
-            p.log.warn(`Revoked ${toRevoke.length} session(s).`);
-          } else {
-            logHotkey("[no sessions revoked]");
-          }
-        } finally {
-          prompting = false;
-          resume();
+      runHotkeyPrompt(async () => {
+        const toRevoke = await p.multiselect({
+          message: `Select OAuth session(s) to REVOKE (space to toggle, enter to confirm):`,
+          required: false,
+          options: [...store.sessions.values()].map((s) => ({
+            value: s.id,
+            label: `${s.id} (created ${s.createdAt.slice(0, 16).replace("T", " ")})`,
+            hint: `last used ${s.lastUsedAt.slice(0, 16).replace("T", " ")}`,
+          })),
+        });
+        if (!p.isCancel(toRevoke) && toRevoke.length > 0) {
+          for (const id of toRevoke) store.sessions.delete(id);
+          store.save();
+          p.log.warn(`Revoked ${toRevoke.length} session(s).`);
+        } else {
+          logHotkey("[no sessions revoked]");
         }
-      })();
+      });
       return;
     }
     if (key === "w" || key === "W") {
-      prompting = true;
-      pause();
-      void (async () => {
-        try {
-          const list = [...cfg.workspaces.entries()]
-            .map(([name, dir]) => `  ${name}${name === cfg.defaultWorkspace ? " (default)" : ""}: ${dir}`)
-            .join("\n");
-          p.note(list, `Workspaces (${cfg.workspaces.size})`);
+      runHotkeyPrompt(async () => {
+        const list = [...cfg.workspaces.entries()]
+          .map(([name, dir]) => `  ${name}${name === cfg.defaultWorkspace ? " (default)" : ""}: ${dir}`)
+          .join("\n");
+        p.note(list, `Workspaces (${cfg.workspaces.size})`);
 
-          const addOne = await p.confirm({
-            message: "Add a workspace folder?",
-            initialValue: false,
-          });
-          if (p.isCancel(addOne) || !addOne) return;
+        const addOne = await p.confirm({
+          message: "Add a workspace folder?",
+          initialValue: false,
+        });
+        if (p.isCancel(addOne) || !addOne) return;
 
-          const rawDir = await p.text({
-            message: "Workspace folder path:",
-            placeholder: process.cwd(),
-            validate(v) {
-              const trimmed = (v ?? "").trim();
-              if (!trimmed) return "Enter a directory path";
-              try {
-                const real = fsSync.realpathSync(path.resolve(trimmed));
-                if (!fsSync.statSync(real).isDirectory()) return "Path is not a directory";
-              } catch {
-                return "Directory does not exist";
-              }
-            },
-          });
-          if (p.isCancel(rawDir)) return;
+        const rawDir = await p.text({
+          message: "Workspace folder path:",
+          placeholder: process.cwd(),
+          validate(v) {
+            const trimmed = (v ?? "").trim();
+            if (!trimmed) return "Enter a directory path";
+            try {
+              const real = fsSync.realpathSync(path.resolve(trimmed));
+              if (!fsSync.statSync(real).isDirectory()) return "Path is not a directory";
+            } catch {
+              return "Directory does not exist";
+            }
+          },
+        });
+        if (p.isCancel(rawDir)) return;
 
-          const realDir = fsSync.realpathSync(path.resolve(rawDir.trim()));
-          const wsName = await p.text({
-            message: "Workspace alias:",
-            initialValue: path.basename(realDir) || "default",
-            validate(v) {
-              const n = (v ?? "").trim();
-              if (!n) return "Alias cannot be empty";
-              if (n.includes(",") || n.includes("=")) return "Alias cannot contain ',' or '='";
-              if (cfg.workspaces.has(n)) return `Workspace "${n}" already exists`;
-            },
-          });
-          if (p.isCancel(wsName)) return;
+        const realDir = fsSync.realpathSync(path.resolve(rawDir.trim()));
+        const wsName = await p.text({
+          message: "Workspace alias:",
+          initialValue: path.basename(realDir) || "default",
+          validate(v) {
+            const n = (v ?? "").trim();
+            if (!n) return "Alias cannot be empty";
+            if (n.includes(",") || n.includes("=")) return "Alias cannot contain ',' or '='";
+            if (cfg.workspaces.has(n)) return `Workspace "${n}" already exists`;
+          },
+        });
+        if (p.isCancel(wsName)) return;
 
-          cfg.workspaces.set(wsName.trim(), realDir);
-          p.log.success(`Added workspace "${wsName.trim()}" -> ${realDir}`);
+        cfg.workspaces.set(wsName.trim(), realDir);
+        p.log.success(`Added workspace "${wsName.trim()}" -> ${realDir}`);
 
-          const configPath = resolveConfigPath(parseCliArgs(process.argv.slice(2)), process.env);
-          const configFileName = path.basename(configPath);
-          const shouldSave = await p.confirm({
-            message: `Save updated workspaces to ${configFileName}? (comments may be reformatted)`,
-            initialValue: false,
-          });
-          if (!p.isCancel(shouldSave) && shouldSave) {
-            const existing = loadYamlConfig(configPath) ?? {};
-            const baseMode = existing.mode ?? (cfg.mode === "full" ? "turbo" : cfg.mode);
-            saveYamlConfig(
-              savedToYamlConfig(
-                {
-                  ...existing,
-                  publicUrl: existing.publicUrl ?? (cfg.tunnel ? undefined : cfg.publicUrl),
-                  ...(cfg.tunnel ? { tunnel: cfg.tunnel.provider } : {}),
-                  port: existing.port ?? cfg.port,
-                  mode: baseMode,
-                  presets: existing.presets ?? [...cfg.presets],
-                  ...(cfg.workspaceOverrides ? { workspaceOverrides: cfg.workspaceOverrides } : {}),
-                },
-                cfg.workspaces
-              ),
-              configPath
-            );
-            p.log.success(`Saved workspaces to ${configFileName}.`);
-          }
-        } finally {
-          prompting = false;
-          resume();
+        const configPath = resolveConfigPath(parseCliArgs(process.argv.slice(2)), process.env);
+        const configFileName = path.basename(configPath);
+        const shouldSave = await p.confirm({
+          message: `Save updated workspaces to ${configFileName}? (comments may be reformatted)`,
+          initialValue: false,
+        });
+        if (!p.isCancel(shouldSave) && shouldSave) {
+          const existing = loadYamlConfig(configPath) ?? {};
+          const baseMode = existing.mode ?? (cfg.mode === "full" ? "turbo" : cfg.mode);
+          saveYamlConfig(
+            savedToYamlConfig(
+              {
+                ...existing,
+                publicUrl: existing.publicUrl ?? (cfg.tunnel ? undefined : cfg.publicUrl),
+                ...(cfg.tunnel ? { tunnel: cfg.tunnel.provider } : {}),
+                port: existing.port ?? cfg.port,
+                mode: baseMode,
+                presets: existing.presets ?? [...cfg.presets],
+                ...(cfg.workspaceOverrides ? { workspaceOverrides: cfg.workspaceOverrides } : {}),
+              },
+              cfg.workspaces
+            ),
+            configPath
+          );
+          p.log.success(`Saved workspaces to ${configFileName}.`);
         }
-      })();
+      });
       return;
     }
     if (key === "?" || key === "h" || key === "H") {
       logHotkey("[hotkeys: v=verbose · m=cycle mode · f=toggle FULL (confirm) · w=workspaces · c=copy URL · p=new pairing code · r=revoke sessions · Ctrl+C=stop]");
     }
-  };
-
-  const applyRaw = (enable: boolean) => {
-    if (!process.stdin.isTTY) return;
-    try {
-      process.stdin.setRawMode(enable);
-    } catch {
-      // ignore if terminal does not support raw mode
-    }
-  };
-
-  const start = () => {
-    process.stdin.on("data", onData);
-    process.stdin.resume();
-    applyRaw(true);
-  };
-
-  const pause = () => {
-    if (disposed || paused) return;
-    paused = true;
-    process.stdin.off("data", onData);
-    applyRaw(false);
-  };
-
-  const resume = () => {
-    if (disposed || !paused) return;
-    paused = false;
-    start();
   };
 
   const dispose = () => {
@@ -854,27 +925,25 @@ export function attachRuntimeHotkeys(cfg: RuntimeConfig, store?: AuthStore): Hot
   };
 
   start();
-  return { pause, resume, dispose };
+  return { pause, resume, withPrompt, dispose };
 }
 
 export function createTerminalApprovalGate(
   cfg: RuntimeConfig,
-  hotkeys?: Pick<HotkeyController, "pause" | "resume">
+  hotkeys?: Pick<HotkeyController, "pause" | "resume"> & Partial<Pick<HotkeyController, "withPrompt">>
 ): ApprovalFn {
   const sessionAlwaysAllowed = new Set<string>();
-  let approvalQueue: Promise<void> = Promise.resolve();
+  const fallbackLock = createTerminalPromptLock(hotkeys);
+  const runExclusive = hotkeys?.withPrompt ?? fallbackLock;
 
   return async (actionKey: string, summary: string, detail?: string): Promise<boolean> => {
     if (sessionAlwaysAllowed.has(actionKey)) return true;
     if (cfg.headless) return false;
 
-    let granted = false;
-    const run = async () => {
+    return runExclusive(async () => {
       if (sessionAlwaysAllowed.has(actionKey)) {
-        granted = true;
-        return;
+        return true;
       }
-      hotkeys?.pause();
       const signal = AbortSignal.timeout(APPROVAL_TIMEOUT_MS);
       let showDetail = Boolean(detail && cfg.verboseLog);
       try {
@@ -894,30 +963,21 @@ export function createTerminalApprovalGate(
             options,
           });
           if (p.isCancel(choice) || choice === "n") {
-            granted = false;
-            break;
+            return false;
           } else if (choice === "d" && detail) {
             showDetail = !showDetail;
             continue;
           } else if (choice === "a") {
             sessionAlwaysAllowed.add(actionKey);
-            granted = true;
-            break;
+            return true;
           } else {
-            granted = true;
-            break;
+            return true;
           }
         }
       } catch {
         p.log.warn(`Approval timed out (45s) — denied: ${summary}`);
-        granted = false;
-      } finally {
-        hotkeys?.resume();
+        return false;
       }
-    };
-
-    approvalQueue = approvalQueue.then(run, run);
-    await approvalQueue;
-    return granted;
+    });
   };
 }
