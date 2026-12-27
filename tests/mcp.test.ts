@@ -50,6 +50,7 @@ import { computeCompactDiff, formatDiffForTerminal, formatDiffStats } from "../s
 import { buildRgArgs, buildRipgrepIncludeGlobs, isRipgrepAvailable, searchWithRipgrep } from "../src/ripgrep.ts";
 import { extractCloudflaredUrl, parseTunnelProvider } from "../src/tunnel.ts";
 import { ProcessManager } from "../src/processes.ts";
+import { formatCommandForLog } from "../src/tools.ts";
 import { cyclePermissionMode } from "../src/tui.ts";
 import { loadBuiltInPresets } from "../src/presets.ts";
 import type { CommandPreset, PermissionMode, RuntimeConfig } from "../src/types.ts";
@@ -917,6 +918,82 @@ describe("diff preview & verbose log config", () => {
 
     const offOpt = resolveOptimizationConfig(parseCliArgs(["--no-verbose"]), { MCP_VERBOSE: "1" }, {});
     expect(offOpt.verboseLog).toBe(false);
+  });
+});
+
+describe("command activity log formatting", () => {
+  test("formatCommandForLog keeps multiline and long commands single-line with ellipsis and line count", () => {
+    expect(formatCommandForLog("curl -s http://192.168.1.1/")).toBe("curl -s http://192.168.1.1/");
+
+    // Heredoc / multiline commands collapse to first line + (+N lines)
+    expect(
+      formatCommandForLog("python3 - << 'EOF'\nimport urllib.request\nprint('ok')\nEOF")
+    ).toBe("python3 - << 'EOF' (+3 lines)");
+
+    // Singular (+1 line) and CRLF normalization
+    expect(formatCommandForLog("echo one\r\necho two\r\n")).toBe("echo one (+1 line)");
+
+    // Long single-line commands truncate cleanly with ellipsis and no trailing space
+    const longSingle = `bash -lc echo "=== ROUTER ARP ==="; ip neigh show 192.168.1.1; echo "=== ROUTER EXTRA ==="`;
+    const formattedSingle = formatCommandForLog(longSingle, 80);
+    expect(formattedSingle.length).toBeLessThanOrEqual(80);
+    expect(formattedSingle.endsWith("…")).toBe(true);
+    expect(formattedSingle).not.toMatch(/ …$/);
+    expect(formattedSingle).not.toContain("\n");
+
+    // Long first line + extra lines preserves the (+N lines) suffix within maxLen
+    const longMulti = `python3 -c import urllib.request, urllib.parse, http.cookiejar, base64, re, json\n\ncj = 1\nprint(cj)`;
+    const formattedMulti = formatCommandForLog(longMulti, 80);
+    expect(formattedMulti.length).toBeLessThanOrEqual(80);
+    expect(formattedMulti).toContain("… (+3 lines)");
+    expect(formattedMulti).not.toContain("\n");
+
+    // Strips tabs, control chars, and ANSI escapes
+    expect(formatCommandForLog("\x1b[31mecho\t\thello\x07\x1b[0m")).toBe("echo hello");
+  });
+
+  test("run_command activity log stays single-line for multiline commands", async () => {
+    const tmpDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "mcp-cmdlog-test-")));
+    const logged: string[] = [];
+    const origLog = console.log;
+    console.log = (...args: unknown[]) => {
+      logged.push(args.map(String).join(" "));
+    };
+    try {
+      const cfg: RuntimeConfig = {
+        port: 3456,
+        publicUrl: "https://test.example.com",
+        workspaces: new Map([["app", tmpDir]]),
+        defaultWorkspace: "app",
+        mode: "turbo",
+        presets: new Set(),
+        customPresets: {},
+        browserPrompts: false,
+        headless: true,
+        compactOutput: true,
+        maxReadLines: 400,
+        maxOutputChars: 16000,
+        respectGitignore: true,
+        stripAnsi: true,
+        activityLog: true,
+        verboseLog: false,
+        disabledTools: new Set(),
+      };
+      const client = await createTestClient(cfg);
+      await client.callTool("run_command", {
+        command: "echo line1\necho line2\necho line3",
+      });
+      await client.close();
+    } finally {
+      console.log = origLog;
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+    const entry = logged.find((line) => line.includes("run_command"));
+    expect(entry).toBeDefined();
+    expect(entry!).not.toContain("\n");
+    expect(entry!).not.toContain("\r");
+    expect(entry!).toContain("echo line1 (+2 lines)");
+    expect(entry!).toContain("exit 0");
   });
 });
 
