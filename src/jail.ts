@@ -10,6 +10,10 @@ import {
   type RuntimeConfig,
 } from "./types.ts";
 
+type PathJailConfig = Pick<RuntimeConfig, "workspaces" | "defaultWorkspace" | "mode"> & {
+  workspaceOverrides?: RuntimeConfig["workspaceOverrides"];
+};
+
 export function getEffectiveWorkspacePolicy(
   cfg: Pick<RuntimeConfig, "defaultWorkspace" | "mode" | "presets" | "workspaceOverrides">,
   workspaceName?: string
@@ -22,6 +26,11 @@ export function getEffectiveWorkspacePolicy(
   };
 }
 
+function getEffectiveWorkspaceMode(cfg: PathJailConfig, workspaceName?: string): PermissionMode {
+  const name = workspaceName || cfg.defaultWorkspace;
+  return cfg.workspaceOverrides?.[name]?.mode ?? cfg.mode;
+}
+
 export function getWorkspaceRoot(cfg: Pick<RuntimeConfig, "workspaces" | "defaultWorkspace">, workspaceName?: string): string {
   const name = workspaceName || cfg.defaultWorkspace;
   const root = cfg.workspaces.get(name);
@@ -31,34 +40,81 @@ export function getWorkspaceRoot(cfg: Pick<RuntimeConfig, "workspaces" | "defaul
   return root;
 }
 
+function normalizeForCompare(p: string): string {
+  return process.platform === "win32" ? p.toLowerCase() : p;
+}
+
+export function isSamePath(a: string, b: string): boolean {
+  return normalizeForCompare(path.resolve(a)) === normalizeForCompare(path.resolve(b));
+}
+
 export function isInsideRoot(targetRealPath: string, root: string): boolean {
-  return targetRealPath === root || targetRealPath.startsWith(root + path.sep);
+  const normTarget = normalizeForCompare(targetRealPath);
+  const normRoot = normalizeForCompare(root);
+  if (normTarget === normRoot) return true;
+  const prefix = normRoot.endsWith(path.sep) ? normRoot : normRoot + path.sep;
+  return normTarget.startsWith(prefix);
+}
+
+export function normalizeSegmentName(segment: string): string {
+  return segment.replace(/[. ]+$/, "").toLowerCase();
+}
+
+export function hasNtfsAlternateDataStream(targetPath: string): boolean {
+  const withoutDrive = targetPath.replace(/^[a-zA-Z]:/, "");
+  if (process.platform === "win32") {
+    return withoutDrive.includes(":");
+  }
+  return /::\$DATA/i.test(withoutDrive);
+}
+
+export function hasGitSegment(absPath: string, root: string): boolean {
+  const rel = path.relative(root, absPath);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return false;
+  return rel.split(path.sep).some((seg) => normalizeSegmentName(seg) === ".git");
 }
 
 const SAFE_ENV_FILES = new Set([".env.example", ".env.sample", ".env.template"]);
 const SENSITIVE_MCP_STATE_FILES = new Set([".mcp-tokens.json", ".mcp-config.json"]);
 
 export function isSensitiveEnvFile(filePath: string): boolean {
-  const base = path.basename(filePath).toLowerCase();
+  const base = normalizeSegmentName(path.basename(filePath));
   if (SAFE_ENV_FILES.has(base)) return false;
   return base === ".env" || base.startsWith(".env.");
 }
 
 export function isSensitiveMcpStateFile(filePath: string): boolean {
-  return SENSITIVE_MCP_STATE_FILES.has(path.basename(filePath).toLowerCase());
+  return SENSITIVE_MCP_STATE_FILES.has(normalizeSegmentName(path.basename(filePath)));
+}
+
+function assertNotBlockedWriteTarget(absPath: string, root: string): void {
+  if (hasGitSegment(absPath, root)) {
+    throw new Error("Access denied: writing inside .git is blocked.");
+  }
+  const base = normalizeSegmentName(path.basename(absPath));
+  if (base === ".env" || base.startsWith(".env.")) {
+    throw new Error("Access denied: writing .env files is blocked.");
+  }
+  if (isSensitiveMcpStateFile(absPath)) {
+    throw new Error("Access denied: writing internal MCP state files is blocked.");
+  }
 }
 
 export async function resolveExistingPath(
-  cfg: Pick<RuntimeConfig, "workspaces" | "defaultWorkspace" | "mode">,
+  cfg: PathJailConfig,
   workspaceName: string | undefined,
   targetPath: string
 ): Promise<string> {
   if (targetPath.includes("\0")) throw new Error("Invalid path: null byte.");
   const root = getWorkspaceRoot(cfg, workspaceName);
   const candidate = path.resolve(root, targetPath);
+  const effectiveMode = getEffectiveWorkspaceMode(cfg, workspaceName);
 
-  if (cfg.mode === "full") return fs.realpath(candidate);
+  if (effectiveMode === "full") return fs.realpath(candidate);
 
+  if (hasNtfsAlternateDataStream(targetPath)) {
+    throw new Error("Access denied: NTFS alternate data streams are blocked.");
+  }
   if (!isInsideRoot(candidate, root)) {
     throw new Error("Access denied: path escapes workspace root.");
   }
@@ -82,36 +138,35 @@ export async function resolveExistingPath(
 }
 
 export async function resolveWritablePath(
-  cfg: Pick<RuntimeConfig, "workspaces" | "defaultWorkspace" | "mode">,
+  cfg: PathJailConfig,
   workspaceName: string | undefined,
   targetPath: string
 ): Promise<string> {
   if (targetPath.includes("\0")) throw new Error("Invalid path: null byte.");
   const root = getWorkspaceRoot(cfg, workspaceName);
   const candidate = path.resolve(root, targetPath);
+  const effectiveMode = getEffectiveWorkspaceMode(cfg, workspaceName);
 
-  if (cfg.mode === "full") return candidate;
+  if (effectiveMode === "full") return candidate;
 
+  if (hasNtfsAlternateDataStream(targetPath)) {
+    throw new Error("Access denied: NTFS alternate data streams are blocked.");
+  }
   if (!isInsideRoot(candidate, root)) {
     throw new Error("Access denied: path escapes workspace root.");
   }
-  const segments = path.relative(root, candidate).split(path.sep);
-  if (segments.includes(".git")) {
-    throw new Error("Access denied: writing inside .git is blocked.");
+  if (isSamePath(candidate, root)) {
+    throw new Error("Access denied: refusing to modify workspace root directly.");
   }
-  const base = path.basename(candidate).toLowerCase();
-  if (base === ".env" || base.startsWith(".env.")) {
-    throw new Error("Access denied: writing .env files is blocked.");
-  }
-  if (isSensitiveMcpStateFile(candidate)) {
-    throw new Error("Access denied: writing internal MCP state files is blocked.");
-  }
+  assertNotBlockedWriteTarget(candidate, root);
 
   try {
     const stat = await fs.lstat(candidate);
     if (stat.isSymbolicLink()) throw new Error("Access denied: refusing to write through symlink.");
     const real = await fs.realpath(candidate);
     if (!isInsideRoot(real, root)) throw new Error("Access denied: target escapes workspace root.");
+    if (isSamePath(real, root)) throw new Error("Access denied: refusing to modify workspace root directly.");
+    assertNotBlockedWriteTarget(real, root);
     return real;
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
@@ -124,6 +179,9 @@ export async function resolveWritablePath(
       if (!isInsideRoot(realAncestor, root)) {
         throw new Error("Access denied: parent symlink escapes workspace root.");
       }
+      if (hasGitSegment(realAncestor, root)) {
+        throw new Error("Access denied: writing inside .git is blocked.");
+      }
       break;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
@@ -133,6 +191,12 @@ export async function resolveWritablePath(
     }
   }
   return candidate;
+}
+
+export function normalizeCmdName(raw: string): string {
+  const unquoted = raw.replace(/^["']|["']$/g, "").replace(/\^/g, "");
+  const base = path.basename(unquoted.replace(/\\/g, "/")).toLowerCase();
+  return base.replace(/\.(exe|cmd|bat|com|ps1)$/i, "");
 }
 
 const READ_ONLY_GIT_SUBS = new Set(["status", "diff", "log", "branch", "show"]);
@@ -155,18 +219,29 @@ function hasDangerousGitFlag(args: string[]): boolean {
     (a) =>
       a === "-c" ||
       a.startsWith("-c=") ||
+      (a.startsWith("-c") && a.length > 2 && a.includes("=")) ||
+      a === "-C" ||
+      (a.startsWith("-C") && a.length > 2) ||
+      a === "--git-dir" ||
+      a.startsWith("--git-dir=") ||
+      a === "--work-tree" ||
+      a.startsWith("--work-tree=") ||
       a === "--exec-path" ||
       a.startsWith("--exec-path=") ||
       a === "--output" ||
       a.startsWith("--output=") ||
       a === "--ext-diff" ||
       a === "--config-env" ||
-      a.startsWith("--config-env=")
+      a.startsWith("--config-env=") ||
+      a === "--upload-pack" ||
+      a.startsWith("--upload-pack=") ||
+      a === "--receive-pack" ||
+      a.startsWith("--receive-pack=")
   );
 }
 
 export function isReadOnlyGit(cmd: string, args: string[]): boolean {
-  if (cmd !== "git") return false;
+  if (normalizeCmdName(cmd) !== "git") return false;
   const sub = args[0] ?? "";
   if (!READ_ONLY_GIT_SUBS.has(sub)) return false;
   if (hasDangerousGitFlag(args)) return false;
@@ -184,7 +259,20 @@ export function matchesCustomPresetRule(rule: string, cmd: string, args: string[
   if (cmd !== parts[0]) return false;
   const prefixArgs = parts.slice(1);
   if (args.length < prefixArgs.length) return false;
-  return prefixArgs.every((expected, i) => args[i] === expected);
+  if (!prefixArgs.every((expected, i) => args[i] === expected)) return false;
+
+  // For syntax-only shell checks (e.g. `bash -n`), block flags that re-enable execution (`+n`, `-c`, etc.)
+  if (
+    (parts[0] === "bash" || parts[0] === "sh" || parts[0] === "zsh") &&
+    prefixArgs.length === 1 &&
+    prefixArgs[0] === "-n"
+  ) {
+    const rest = args.slice(1);
+    if (rest.some((a) => a.startsWith("+") || a.startsWith("-"))) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function isCommandInPresets(
@@ -194,7 +282,7 @@ export function isCommandInPresets(
   customPresets?: CustomPresetsMap
 ): boolean {
   if (args.some((a) => a.includes("\0") || a.includes(".."))) return false;
-  if (cmd === "git" && hasDangerousGitFlag(args)) return false;
+  if (normalizeCmdName(cmd) === "git" && hasDangerousGitFlag(args)) return false;
 
   const builtIn = getBuiltInPresetMap();
   for (const name of presets) {

@@ -768,6 +768,9 @@ export function createMcpServer(
         const target = await resolveWritablePath(cfg, workspace, filePath);
         const current = await fs.readFile(target, "utf8");
         const { updated, totalReplacements } = applyEditsToContent(current, editList);
+        if (Buffer.byteLength(updated, "utf8") > MAX_FILE_BYTES) {
+          throw new Error(`Edit exceeds ${MAX_FILE_BYTES} byte limit.`);
+        }
         const diff = computeCompactDiff(current, updated);
         const diffStats = formatDiffStats(diff);
         const diffPreview = formatDiffForTerminal(diff);
@@ -808,6 +811,10 @@ export function createMcpServer(
       async ({ workspace, filePath }) => {
         const t0 = Date.now();
         const target = await resolveWritablePath(cfg, workspace, filePath);
+        const stat = await fs.lstat(target);
+        if (!stat.isFile()) {
+          throw new Error("Refusing to delete: target is not a regular file.");
+        }
         await requireWriteApproval("delete_file", `delete_file ${filePath}`, undefined, workspace);
         await fs.unlink(target);
         logActivity(cfg, "delete_file", filePath, t0);
@@ -834,6 +841,24 @@ export function createMcpServer(
         const t0 = Date.now();
         const src = await resolveWritablePath(cfg, workspace, fromPath);
         const dst = await resolveWritablePath(cfg, workspace, toPath);
+        const srcStat = await fs.lstat(src);
+        if (!srcStat.isFile()) {
+          throw new Error("Refusing to move: source is not a regular file.");
+        }
+        const isCaseOnlyRename =
+          process.platform === "win32" && src.toLowerCase() === dst.toLowerCase() && src !== dst;
+        if (!isCaseOnlyRename) {
+          let dstExists = false;
+          try {
+            await fs.lstat(dst);
+            dstExists = true;
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+          }
+          if (dstExists) {
+            throw new Error(`Refusing to overwrite existing path "${toPath}". Delete or edit it explicitly first.`);
+          }
+        }
         await requireWriteApproval("move_file", `move_file ${fromPath} -> ${toPath}`, undefined, workspace);
         await fs.mkdir(path.dirname(dst), { recursive: true });
         await fs.rename(src, dst);
