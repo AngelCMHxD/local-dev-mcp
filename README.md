@@ -105,7 +105,7 @@ Even in `auto` and `turbo` modes, the server enforces layered anti-accidental-de
 | Tool | Description |
 | :--- | :--- |
 | `list_workspaces` | List configured workspace names, default workspace, and active permission mode. |
-| `list_files` | List directory entries (supports recursive `depth` 1–5, filename glob `pattern`, `maxEntries`, compact tree format, and `.gitignore`). |
+| `list_files` | List directory entries (supports recursive `depth` 1–10, filename glob `pattern`, `maxEntries`, compact tree format, and `.gitignore`). |
 | `search_files` | Search text/regex across files with grouped output, `include` glob filters (forwarded to `ripgrep`), `filesOnly` counts, and `contextLines`; skips binaries, lockfiles, and `.gitignore`. |
 | `read_file` | Read UTF-8 file(s) with line numbers, `startLine`/`endLine` slicing (`endLine: 0` reads to EOF), fairly budgeted batch reading (`files[]`, up to 15), binary rejection, and a configurable default line cap (`--max-read-lines`). |
 | `write_file` | Create a new file or overwrite an existing file. |
