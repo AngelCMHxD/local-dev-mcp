@@ -45,6 +45,7 @@ import {
   collapseTemplatedLines,
   compileIncludeFilter,
   compressCommandOutput,
+  expandIncludePatterns,
   formatBatchReadOutput,
   GitignoreMatcher,
   truncateText,
@@ -591,12 +592,17 @@ describe("token & efficiency helpers", () => {
     expect(matcher.isIgnored("nested/root-only.txt", false)).toBe(false);
   });
 
-  test("compileIncludeFilter supports comma lists and brace globs", () => {
+  test("compileIncludeFilter supports comma lists, brace globs, and caps exponential brace expansion", () => {
     const match = compileIncludeFilter("*.{ts,tsx},src/special/*.json")!;
     expect(match("src/app.ts")).toBe(true);
     expect(match("components/Btn.tsx")).toBe(true);
     expect(match("src/special/data.json")).toBe(true);
     expect(match("README.md")).toBe(false);
+
+    // Adversarial brace pattern must terminate quickly and stay bounded
+    const explosive = "{a,b}".repeat(25);
+    const expanded = expandIncludePatterns(explosive);
+    expect(expanded.length).toBeLessThanOrEqual(64);
   });
 
   test("buildSafeEnv forwards Windows runtime dirs and sets NO_COLOR when stripAnsi is on", () => {

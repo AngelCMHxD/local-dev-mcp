@@ -476,19 +476,28 @@ export function isBinaryBuffer(buf: Buffer): boolean {
   return false;
 }
 
-function expandSimpleBraces(pattern: string): string[] {
-  const match = /\{([^{}]+)\}/.exec(pattern);
-  if (!match) return [pattern];
-  const prefix = pattern.slice(0, match.index);
-  const suffix = pattern.slice(match.index + match[0].length);
-  const parts = match[1]!.split(",");
-  const expanded: string[] = [];
-  for (const part of parts) {
-    for (const sub of expandSimpleBraces(`${prefix}${part}${suffix}`)) {
-      expanded.push(sub);
+const MAX_BRACE_EXPANSIONS = 64;
+
+function expandSimpleBraces(pattern: string, maxItems = MAX_BRACE_EXPANSIONS): string[] {
+  const results: string[] = [];
+  const queue: string[] = [pattern];
+
+  while (queue.length > 0 && results.length < maxItems) {
+    const current = queue.shift()!;
+    const match = /\{([^{}]+)\}/.exec(current);
+    if (!match) {
+      results.push(current);
+      continue;
+    }
+    const prefix = current.slice(0, match.index);
+    const suffix = current.slice(match.index + match[0].length);
+    const parts = match[1]!.split(",");
+    for (const part of parts) {
+      if (results.length + queue.length >= maxItems) break;
+      queue.push(`${prefix}${part}${suffix}`);
     }
   }
-  return expanded;
+  return results;
 }
 
 export function globToRegExp(glob: string): RegExp {
