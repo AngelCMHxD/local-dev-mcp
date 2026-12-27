@@ -702,13 +702,30 @@ describe("MCP tools optimizations", () => {
     expect(text).not.toContain("ignored_dir");
     expect(text).not.toContain("debug.log");
 
-    // Pattern search walks recursively by default (depth 5) and returns relative file paths only
+    // Pattern search walks recursively by default (depth 10) and returns relative file paths only
     const matched = await client.callTool("list_files", { pattern: "*.{ts,md}" });
     const matchedText = matched.content[0].text as string;
     expect(matchedText).toContain("src/alpha.ts");
     expect(matchedText).toContain("src/nested/beta.md");
     expect(matchedText).not.toContain("src/long.txt");
     expect(matchedText).not.toContain("ignored_dir");
+
+    // Deeply nested file (depth 7) is found by pattern without passing explicit depth
+    const deepDir = path.join(tmpDir, "a", "b", "c", "d", "e", "f");
+    await fs.mkdir(deepDir, { recursive: true });
+    await fs.writeFile(path.join(deepDir, "deep-target.ts"), "export const deep = true;\n");
+    // Also verify unreadable subdirectories are skipped cleanly (when not running as root)
+    const lockedDir = path.join(tmpDir, "a", "locked-sub");
+    await fs.mkdir(lockedDir, { recursive: true });
+    const canTestChmod = process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0;
+    if (canTestChmod) await fs.chmod(lockedDir, 0o000);
+    try {
+      const deepMatch = await client.callTool("list_files", { pattern: "deep-target.ts" });
+      expect(deepMatch.content[0].text).toBe("a/b/c/d/e/f/deep-target.ts");
+    } finally {
+      if (canTestChmod) await fs.chmod(lockedDir, 0o755);
+      await fs.rm(path.join(tmpDir, "a"), { recursive: true, force: true });
+    }
 
     const none = await client.callTool("list_files", { pattern: "*.rs" });
     expect(none.content[0].text).toBe("No matching files found.");
@@ -812,15 +829,26 @@ describe("MCP tools optimizations", () => {
     expect(fairText).toContain("tokenHit inside markdown");
     await budgetedClient.close();
 
-    // Direct unit check on formatBatchReadOutput water-filling + tiny-cap fallback
+    // Direct unit check on formatBatchReadOutput water-filling + synced header + tiny-cap fallback
     const entries = [
-      { filePath: "big.ts", text: "[big.ts · lines 1-20 of 20]\n" + Array.from({ length: 20 }, (_, i) => `${i + 1}: ${"x".repeat(30)}`).join("\n") },
+      {
+        filePath: "big.ts",
+        text:
+          "[big.ts · lines 1-20 of 20 · capped at 20 lines; pass startLine=21 to continue]\n" +
+          Array.from({ length: 20 }, (_, i) => `${i + 1}: ${"x".repeat(30)}`).join("\n"),
+      },
       { filePath: "small.ts", text: "[small.ts · lines 1-1 of 1]\n1: tiny" },
     ];
     const fairOut = formatBatchReadOutput(entries, 300);
     expect(fairOut).toContain("[small.ts · lines 1-1 of 1]\n1: tiny");
     expect(fairOut).toContain("batch cap: omitted");
     expect(fairOut.length).toBeLessThanOrEqual(300);
+    // Header end line matches the actual truncated line and startLine continuation hint
+    const nextMatch = /pass startLine=(\d+) to continue/.exec(fairOut);
+    expect(nextMatch).toBeTruthy();
+    const expectedEnd = Number(nextMatch![1]) - 1;
+    expect(fairOut).toContain(`[big.ts · lines 1-${expectedEnd} of 20]`);
+    expect(fairOut).not.toContain("lines 1-20 of 20");
 
     const tinyOut = formatBatchReadOutput(entries, 80);
     expect(tinyOut).toContain("omitted: small.ts");
@@ -1339,6 +1367,103 @@ describe("ripgrep search backend", () => {
       expect(tsxGlobIdx).toBeGreaterThan(-1);
       expect(envExclIdx).toBeGreaterThan(tsxGlobIdx);
       expect(rgArgs).toContain("--iglob=!*.min.js");
+      expect(rgArgs).toContain("--max-count=20");
+
+      const filesOnlyArgs = buildRgArgs({
+        root: tmpDir,
+        startDir: tmpDir,
+        pattern: "NEEDLE_TOKEN",
+        isRegex: false,
+        respectGitignore: true,
+        filesOnly: true,
+        contextLines: 0,
+        maxResults: 20,
+        blockSensitiveEnv: true,
+        includeFilter: null,
+      });
+      expect(filesOnlyArgs.some((a) => a.startsWith("--max-count="))).toBe(false);
+
+      // Verify capping at maxResults with contextLines does not leak orphan context lines from later matches
+      await fs.writeFile(
+        path.join(tmpDir, "many.ts"),
+        [
+          "ctx 1",
+          "export const m1 = 1;",
+          "ctx 3",
+          "filler 4",
+          "ctx 5",
+          "export const m2 = 2;",
+          "ctx 7",
+          "filler 8",
+          "ctx 9",
+          "export const m3 = 3;",
+          "ctx 11",
+          "filler 12",
+          "ctx 13",
+          "export const m4 = 4;",
+          "ctx 15",
+        ].join("\n")
+      );
+      const cappedCtxRes = await searchWithRipgrep({
+        root: tmpDir,
+        startDir: tmpDir,
+        pattern: "export",
+        isRegex: false,
+        respectGitignore: true,
+        filesOnly: false,
+        contextLines: 1,
+        maxResults: 2,
+        blockSensitiveEnv: true,
+        include: "many.ts",
+        includeFilter: compileIncludeFilter("many.ts"),
+      });
+      expect(cappedCtxRes).not.toBeNull();
+      expect(cappedCtxRes!.totalCollected).toBe(2);
+      expect(cappedCtxRes!.grouped).toHaveLength(1);
+      const renderedMany = cappedCtxRes!.grouped[0]!.lines.join("\n");
+      expect(renderedMany).toContain("1- ctx 1");
+      expect(renderedMany).toContain("2: export const m1 = 1;");
+      expect(renderedMany).toContain("3- ctx 3");
+      expect(renderedMany).toContain("5- ctx 5");
+      expect(renderedMany).toContain("6: export const m2 = 2;");
+      expect(renderedMany).toContain("7- ctx 7");
+      expect(renderedMany).not.toContain("ctx 9");
+      expect(renderedMany).not.toContain("m3");
+      expect(renderedMany).not.toContain("ctx 11");
+      expect(renderedMany).not.toContain("ctx 13");
+      expect(renderedMany).not.toContain("m4");
+
+      // Multi-file cap: rg returns up to maxResults per file, so the parser must also strip context
+      // belonging to matches dropped across files once global maxResults is reached.
+      await fs.writeFile(
+        path.join(tmpDir, "multi-a.ts"),
+        ["a1", "MULTI_HIT_1", "a3", "a4", "a5", "MULTI_HIT_2", "a7"].join("\n")
+      );
+      await fs.writeFile(
+        path.join(tmpDir, "multi-b.ts"),
+        ["b1", "MULTI_HIT_3", "b3", "b4", "b5", "MULTI_HIT_4", "b7"].join("\n")
+      );
+      const multiCapped = await searchWithRipgrep({
+        root: tmpDir,
+        startDir: tmpDir,
+        pattern: "MULTI_HIT",
+        isRegex: false,
+        respectGitignore: true,
+        filesOnly: false,
+        contextLines: 1,
+        maxResults: 3,
+        blockSensitiveEnv: true,
+        include: "multi-*.ts",
+        includeFilter: compileIncludeFilter("multi-*.ts"),
+      });
+      expect(multiCapped).not.toBeNull();
+      expect(multiCapped!.totalCollected).toBe(3);
+      for (const fileHit of multiCapped!.grouped) {
+        const matchCount = fileHit.lines.filter((l) => /^\s+\d+: /.test(l)).length;
+        expect(matchCount).toBe(fileHit.totalHits);
+        // Each match with contextLines=1 contributes at most 3 lines (+ optional "--" separator)
+        expect(fileHit.lines.length).toBeLessThanOrEqual(matchCount * 4);
+      }
 
       // Subdirectory prefix stripping and safe fallback for cross-dir path globs
       expect(buildRipgrepIncludeGlobs("src/*.ts", "/repo", "/repo/src")).toEqual(["*.ts"]);

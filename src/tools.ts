@@ -35,6 +35,7 @@ import { ProcessManager } from "./processes.ts";
 import {
   CMD_TIMEOUT_MS,
   IGNORED_DIRS,
+  MAX_CMD_BUFFER_BYTES,
   MAX_CMD_TIMEOUT_MS,
   MAX_FILE_BYTES,
   MAX_IMAGE_BYTES,
@@ -42,6 +43,13 @@ import {
   type ExecError,
   type RuntimeConfig,
 } from "./types.ts";
+
+const SKIPPABLE_FS_ERRORS = new Set(["EACCES", "EPERM", "ENOENT", "EISDIR", "ENOTDIR", "ELOOP"]);
+
+function isSkippableFsError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  return typeof code === "string" && SKIPPABLE_FS_ERRORS.has(code);
+}
 
 const execFileAsync = promisify(execFile);
 const execAsync = promisify(exec);
@@ -356,9 +364,9 @@ export function createMcpServer(
             .number()
             .int()
             .min(1)
-            .max(5)
+            .max(10)
             .optional()
-            .describe("Tree depth 1-5 (default 1, or 5 when pattern is set)"),
+            .describe("Tree depth 1-10 (default 1, or 10 when pattern is set)"),
           pattern: z.string().optional().describe("Glob filter for file names (e.g. \"*.ts,*.tsx\")"),
           maxEntries: z.number().int().min(1).max(500).default(200).describe("Max entries"),
         }),
@@ -369,14 +377,20 @@ export function createMcpServer(
         const target = await resolveExistingPath(cfg, workspace, dir);
         const root = getWorkspaceRoot(cfg, workspace);
         const initialMatcher = await loadInitialGitignore(root, target, cfg.respectGitignore);
-        const effectiveDepth = depth ?? (pattern ? 5 : 1);
+        const effectiveDepth = depth ?? (pattern ? 10 : 1);
         const patternFilter = compileIncludeFilter(pattern);
 
         const lines: string[] = [];
         let omitted = 0;
 
         async function walk(current: string, currentDepth: number, matcher: GitignoreMatcher) {
-          const entries = await fs.readdir(current, { withFileTypes: true });
+          let entries;
+          try {
+            entries = await fs.readdir(current, { withFileTypes: true });
+          } catch (err) {
+            if (currentDepth > 1 && isSkippableFsError(err)) return;
+            throw err;
+          }
           entries.sort((a, b) => {
             if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
             return a.name.localeCompare(b.name);
@@ -490,7 +504,13 @@ export function createMcpServer(
 
         async function walk(current: string, matcher: GitignoreMatcher) {
           if (totalCollected >= maxResults) return;
-          const entries = await fs.readdir(current, { withFileTypes: true });
+          let entries;
+          try {
+            entries = await fs.readdir(current, { withFileTypes: true });
+          } catch (err) {
+            if (current !== startDir && isSkippableFsError(err)) return;
+            throw err;
+          }
           for (const e of entries) {
             if (totalCollected >= maxResults) break;
             if (IGNORED_DIRS.has(e.name)) continue;
@@ -512,10 +532,15 @@ export function createMcpServer(
               if (isBinaryExtension(e.name) || isNoisySearchFile(e.name)) continue;
               if (includeFilter && !includeFilter(relPosix)) continue;
 
-              const stat = await fs.stat(full);
-              if (stat.size > MAX_FILE_BYTES) continue;
-
-              const buf = await fs.readFile(full);
+              let buf: Buffer;
+              try {
+                const stat = await fs.stat(full);
+                if (stat.size > MAX_FILE_BYTES) continue;
+                buf = await fs.readFile(full);
+              } catch (err) {
+                if (isSkippableFsError(err)) continue;
+                throw err;
+              }
               if (isBinaryBuffer(buf)) continue;
 
               const text = buf.toString("utf8");
@@ -941,14 +966,14 @@ export function createMcpServer(
             ? await execAsync(command, {
                 cwd: safeCwd,
                 timeout: effectiveTimeout,
-                maxBuffer: 512 * 1024,
+                maxBuffer: MAX_CMD_BUFFER_BYTES,
                 env: safeEnv,
               })
             : await execFileAsync(command, args, {
                 cwd: safeCwd,
                 shell: false,
                 timeout: effectiveTimeout,
-                maxBuffer: 512 * 1024,
+                maxBuffer: MAX_CMD_BUFFER_BYTES,
                 env: safeEnv,
               });
 

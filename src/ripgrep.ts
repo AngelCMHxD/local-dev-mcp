@@ -110,7 +110,7 @@ export function buildRgArgs(opts: RipgrepSearchOptions): string[] {
   if (opts.filesOnly) {
     args.push("--count-matches", "--with-filename", "--no-heading");
   } else {
-    args.push("--json");
+    args.push("--json", `--max-count=${opts.maxResults}`);
     if (opts.contextLines > 0) {
       args.push("-C", String(opts.contextLines));
     }
@@ -177,7 +177,10 @@ export async function searchWithRipgrep(opts: RipgrepSearchOptions): Promise<Rip
     sep: ":" | "-";
     snippet: string;
   }
-  const byFile = new Map<string, { totalHits: number; entries: PendingEntry[] }>();
+  const byFile = new Map<
+    string,
+    { totalHits: number; matchLines: number[]; lastMatchLine: number; entries: Map<number, PendingEntry> }
+  >();
   let totalCollected = 0;
 
   for (const rawLine of stdout.split(/\r?\n/)) {
@@ -203,19 +206,28 @@ export async function searchWithRipgrep(opts: RipgrepSearchOptions): Promise<Rip
     if (opts.includeFilter && !opts.includeFilter(relPosix)) continue;
 
     const isMatch = msg.type === "match";
-    if (isMatch && totalCollected >= opts.maxResults) continue;
-
     let bucket = byFile.get(relPosix);
+
+    if (totalCollected >= opts.maxResults) {
+      if (isMatch) continue;
+      // Once maxResults is reached, only keep trailing context for the last accepted match in an existing file
+      if (!bucket || bucket.totalHits === 0 || lineNum > bucket.lastMatchLine + opts.contextLines) continue;
+    }
+
     if (!bucket) {
-      if (isMatch && totalCollected >= opts.maxResults) continue;
-      bucket = { totalHits: 0, entries: [] };
+      bucket = { totalHits: 0, matchLines: [], lastMatchLine: 0, entries: new Map() };
       byFile.set(relPosix, bucket);
     }
 
     const snippet = lineText.replace(/\r?\n$/, "").trim().slice(0, 160);
-    bucket.entries.push({ lineNum, sep: isMatch ? ":" : "-", snippet });
+    const existing = bucket.entries.get(lineNum);
+    if (!existing || isMatch) {
+      bucket.entries.set(lineNum, { lineNum, sep: isMatch ? ":" : "-", snippet });
+    }
     if (isMatch) {
       bucket.totalHits++;
+      bucket.matchLines.push(lineNum);
+      if (lineNum > bucket.lastMatchLine) bucket.lastMatchLine = lineNum;
       totalCollected++;
     }
   }
@@ -223,11 +235,20 @@ export async function searchWithRipgrep(opts: RipgrepSearchOptions): Promise<Rip
   const grouped: FileHits[] = [];
   for (const [rel, bucket] of byFile.entries()) {
     if (bucket.totalHits === 0) continue;
-    bucket.entries.sort((a, b) => a.lineNum - b.lineNum);
+
+    // Keep only matches and context lines actually within contextLines of an accepted match
+    const acceptedEntries = [...bucket.entries.values()]
+      .filter((entry) => {
+        if (entry.sep === ":") return true;
+        if (opts.contextLines <= 0) return false;
+        return bucket.matchLines.some((m) => Math.abs(entry.lineNum - m) <= opts.contextLines);
+      })
+      .sort((a, b) => a.lineNum - b.lineNum);
+
     const renderedLines: string[] = [];
     const flatMatches: string[] = [];
     let prevLine: number | null = null;
-    for (const entry of bucket.entries) {
+    for (const entry of acceptedEntries) {
       if (opts.contextLines > 0 && prevLine !== null && entry.lineNum > prevLine + 1) {
         renderedLines.push("  --");
       }

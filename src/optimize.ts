@@ -260,6 +260,18 @@ export interface BatchReadEntry {
   text: string;
 }
 
+function rewriteBatchEntryHeader(kept: string, lastLineNum: number): string {
+  const firstNl = kept.indexOf("\n");
+  if (firstNl === -1) return kept;
+  const header = kept.slice(0, firstNl);
+  const updated = header.replace(
+    /^(\[.+? · lines \d+-)\d+( of \d+)(?: · [^\]]+)?\]$/,
+    `$1${lastLineNum}$2]`
+  );
+  if (updated === header) return kept;
+  return updated + kept.slice(firstNl);
+}
+
 function truncateBatchEntry(text: string, budget: number): string {
   if (text.length <= budget) return text;
   if (budget <= 0) return "";
@@ -285,11 +297,13 @@ function truncateBatchEntry(text: string, budget: number): string {
   const lastLineStart = kept.lastIndexOf("\n") + 1;
   const lastLine = kept.slice(lastLineStart);
   const lineMatch = /^(\d+): /.exec(lastLine);
-  const continueHint = lineMatch ? `; pass startLine=${Number(lineMatch[1]) + 1} to continue` : "";
+  const lastLineNum = lineMatch ? Number(lineMatch[1]) : null;
+  const continueHint = lastLineNum !== null ? `; pass startLine=${lastLineNum + 1} to continue` : "";
   const note = `\n...[batch cap: omitted ${omittedChars} chars${continueHint}]`;
+  const renderedKept = lastLineNum !== null ? rewriteBatchEntryHeader(kept, lastLineNum) : kept;
 
-  if (kept.length + note.length <= budget) {
-    return `${kept}${note}`;
+  if (renderedKept.length + note.length <= budget) {
+    return `${renderedKept}${note}`;
   }
 
   const maxKept = Math.max(1, budget - note.length);
@@ -298,8 +312,10 @@ function truncateBatchEntry(text: string, budget: number): string {
   const finalOmitted = text.length - safeKept.length;
   const safeLastLine = safeKept.slice(safeKept.lastIndexOf("\n") + 1);
   const safeMatch = /^(\d+): /.exec(safeLastLine);
-  const safeHint = safeMatch ? `; pass startLine=${Number(safeMatch[1]) + 1} to continue` : "";
-  return `${safeKept}\n...[batch cap: omitted ${finalOmitted} chars${safeHint}]`;
+  const safeLineNum = safeMatch ? Number(safeMatch[1]) : null;
+  const safeHint = safeLineNum !== null ? `; pass startLine=${safeLineNum + 1} to continue` : "";
+  const renderedSafe = safeLineNum !== null ? rewriteBatchEntryHeader(safeKept, safeLineNum) : safeKept;
+  return `${renderedSafe}\n...[batch cap: omitted ${finalOmitted} chars${safeHint}]`;
 }
 
 /**
