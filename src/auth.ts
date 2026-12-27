@@ -601,7 +601,7 @@ export function registerOAuthRoutes(
     res.redirect(302, redirect.toString());
   });
 
-  const tokenLimiter = createIpRateLimiter(60, 60_000, "json", trustCloudflare);
+  const tokenLimiter = createIpRateLimiter(30, 60_000, "json", trustCloudflare);
 
   app.post("/token", applyOAuthSecurityHeaders, tokenLimiter, (req: Request, res: Response) => {
     const grant_type = asString(req.body?.grant_type);

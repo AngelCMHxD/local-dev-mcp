@@ -58,7 +58,10 @@ import { buildRgArgs, buildRipgrepIncludeGlobs, isRipgrepAvailable, searchWithRi
 import { extractCloudflaredUrl, parseTunnelProvider } from "../src/tunnel.ts";
 import { ProcessManager } from "../src/processes.ts";
 import { formatCommandForLog } from "../src/tools.ts";
-import { cyclePermissionMode } from "../src/tui.ts";
+import {
+  createTerminalPromptLock,
+  cyclePermissionMode,
+} from "../src/tui.ts";
 import { loadBuiltInPresets } from "../src/presets.ts";
 import type { ApprovalFn, CommandPreset, PermissionMode, RuntimeConfig } from "../src/types.ts";
 
@@ -1773,18 +1776,19 @@ describe("ProcessManager & unified process tool", () => {
 
   test("prunes oldest exited processes and aligns [stderr] prefix to line boundaries", async () => {
     const pm = new ProcessManager(2);
-    const p1 = pm.start("bun", ["-e", "process.stderr.write('hel'); setTimeout(() => process.stderr.write('lo\\nline2\\n'), 30);"], process.cwd(), process.env, false);
+    const p1 = pm.start("bun", ["-e", "console.log('p1')"], process.cwd(), process.env, false);
+    await new Promise((r) => setTimeout(r, 40));
     const p2 = pm.start("bun", ["-e", "console.log('p2')"], process.cwd(), process.env, false);
+    await new Promise((r) => setTimeout(r, 40));
     const p3 = pm.start("bun", ["-e", "console.log('p3')"], process.cwd(), process.env, false);
     const running = pm.start("bun", ["-e", "setInterval(() => {}, 5000)"], process.cwd(), process.env, false);
 
     try {
-      await new Promise((r) => setTimeout(r, 250));
-      // Check stderr prefix wasn't inserted mid-word on split chunks (inspect p1 before another exit could prune it, or check a dedicated pm)
+      await new Promise((r) => setTimeout(r, 200));
       const ids = pm.list().map((p) => p.id);
       // Max 2 exited processes retained + 1 running process = 3 total
       expect(ids).toContain(running.id);
-      expect(ids.length).toBeLessThanOrEqual(3);
+      expect(ids.length).toBe(3);
       expect(ids).not.toContain(p1.id);
       expect(ids).toContain(p2.id);
       expect(ids).toContain(p3.id);
@@ -2513,5 +2517,154 @@ describe("smart clipboard", () => {
       server.close();
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("hardening follow-ups (TUI validation, prompt lock, /token rate limit, ProcessManager pruning, Linux safeEnv)", () => {
+  test("parsePermissionMode and parsePort validate inputs and reject typos/out-of-range values", () => {
+    expect(parsePermissionMode(undefined)).toBe("auto");
+    expect(parsePermissionMode("")).toBe("auto");
+    expect(parsePermissionMode("TURBO")).toBe("turbo");
+    expect(parsePermissionMode(" review ")).toBe("review");
+    expect(() => parsePermissionMode("turb")).toThrow('Invalid mode "turb"');
+
+    expect(parsePort(undefined)).toBe(3456);
+    expect(parsePort("")).toBe(3456);
+    expect(parsePort("8080")).toBe(8080);
+    expect(parsePort(65535)).toBe(65535);
+    expect(() => parsePort("0")).toThrow("Invalid port");
+    expect(() => parsePort("70000")).toThrow("Invalid port");
+    expect(() => parsePort("abc")).toThrow("Invalid port");
+    expect(() => parsePort(3456.5)).toThrow("Invalid port");
+    expect(() => parsePort(true)).toThrow("Invalid port");
+  });
+
+  test("createTerminalPromptLock serializes overlapping prompts and balances pause/resume", async () => {
+    const events: string[] = [];
+    const withPrompt = createTerminalPromptLock({
+      pause: () => events.push("pause"),
+      resume: () => events.push("resume"),
+    });
+
+    const first = withPrompt(async () => {
+      events.push("start-1");
+      await new Promise((r) => setTimeout(r, 30));
+      events.push("end-1");
+      return "one";
+    });
+    const second = withPrompt(async () => {
+      events.push("start-2");
+      return "two";
+    });
+
+    const [r1, r2] = await Promise.all([first, second]);
+    expect(r1).toBe("one");
+    expect(r2).toBe("two");
+    expect(events).toEqual(["pause", "start-1", "end-1", "resume", "pause", "start-2", "resume"]);
+
+    // Errors still resume cleanly and do not poison subsequent queued prompts
+    await expect(
+      withPrompt(async () => {
+        throw new Error("boom");
+      })
+    ).rejects.toThrow("boom");
+    expect(await withPrompt(async () => "recovered")).toBe("recovered");
+  });
+
+  test("POST /token enforces per-IP rate limiting", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "mcp-token-rl-"));
+    const publicUrl = "https://mcp.example.test";
+    const store = new AuthStore(path.join(tmpDir, "tokens.json"));
+
+    const app = express();
+    app.use(express.json());
+    app.use(express.urlencoded({ extended: false }));
+    registerOAuthRoutes(app, publicUrl, store);
+
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, "127.0.0.1", () => resolve(s));
+    });
+    const addr = server.address();
+    const base = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+
+    try {
+      let saw429 = false;
+      let retryAfter: string | null = null;
+      let body429: any = null;
+      for (let i = 0; i < 35; i++) {
+        const res = await fetch(`${base}/token`, {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: "invalid" }),
+        });
+        if (res.status === 429) {
+          saw429 = true;
+          retryAfter = res.headers.get("retry-after");
+          body429 = await res.json();
+          break;
+        }
+      }
+      expect(saw429).toBe(true);
+      expect(Number(retryAfter)).toBeGreaterThanOrEqual(1);
+      expect(body429?.error).toBe("too_many_requests");
+    } finally {
+      server.close();
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("ProcessManager prunes oldest exited processes while preserving running ones", async () => {
+    const pm = new ProcessManager(2);
+    const sleeper = pm.start(
+      "bun",
+      ["-e", "setInterval(() => {}, 10000);"],
+      process.cwd(),
+      process.env,
+      false
+    );
+    try {
+      const exitedIds: string[] = [];
+      for (let i = 0; i < 4; i++) {
+        const p = pm.start("bun", ["-e", `process.exit(0)`], process.cwd(), process.env, false);
+        exitedIds.push(p.id);
+        await new Promise((r) => setTimeout(r, 40));
+      }
+
+      // Wait briefly for the last short-lived process to record exit
+      for (let i = 0; i < 20; i++) {
+        const stillRunning = pm.list().filter((p) => p.running);
+        if (stillRunning.length === 1 && pm.list().length <= 3) break;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+
+      const ids = pm.list().map((p) => p.id);
+      expect(ids).toContain(sleeper.id);
+      expect(ids.length).toBe(3); // 1 running + max 2 exited
+      expect(ids).not.toContain(exitedIds[0]);
+      expect(ids).not.toContain(exitedIds[1]);
+    } finally {
+      pm.stopAll();
+    }
+  });
+
+  test("buildSafeEnv forwards Linux desktop/XDG vars without leaking secrets", () => {
+    const env = buildSafeEnv("turbo", true, "linux", {
+      PATH: "/usr/bin",
+      HOME: "/home/dev",
+      DISPLAY: ":0",
+      WAYLAND_DISPLAY: "wayland-1",
+      XDG_RUNTIME_DIR: "/run/user/1000",
+      XDG_DATA_HOME: "/home/dev/.local/share",
+      XDG_STATE_HOME: "/home/dev/.local/state",
+      DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/1000/bus",
+      OPENAI_API_KEY: "secret-should-not-leak",
+    });
+    expect(env.DISPLAY).toBe(":0");
+    expect(env.WAYLAND_DISPLAY).toBe("wayland-1");
+    expect(env.XDG_RUNTIME_DIR).toBe("/run/user/1000");
+    expect(env.XDG_DATA_HOME).toBe("/home/dev/.local/share");
+    expect(env.XDG_STATE_HOME).toBe("/home/dev/.local/state");
+    expect(env.DBUS_SESSION_BUS_ADDRESS).toBe("unix:path=/run/user/1000/bus");
+    expect(env.OPENAI_API_KEY).toBeUndefined();
   });
 });
