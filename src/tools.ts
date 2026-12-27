@@ -77,10 +77,38 @@ function logActivity(
   const ts = isTty ? `\x1b[2m[${formatActivityTime()}]\x1b[0m` : `[${formatActivityTime()}]`;
   const tag = isTty ? `\x1b[36m${tool}\x1b[0m` : tool;
   const ms = isTty ? `\x1b[2m(${elapsed}ms)\x1b[0m` : `(${elapsed}ms)`;
-  console.log(`${ts} ${tag} ${detail}${suffix} ${ms}`);
+  const safeDetail = detail
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/[\x00-\x1f\x7f]+/g, "")
+    .replace(/ {2,}/g, " ")
+    .trim();
+  console.log(`${ts} ${tag} ${safeDetail}${suffix} ${ms}`);
   if (cfg.verboseLog && verboseDetail) {
     console.log(verboseDetail);
   }
+}
+
+export function formatCommandForLog(cmd: string, maxLen = 80): string {
+  const normalized = cmd.replace(/\r\n?/g, "\n").trim();
+  if (!normalized) return "";
+
+  const lines = normalized.split("\n");
+  const firstLine = lines[0]!
+    .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "")
+    .replace(/[\x00-\x1f\x7f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const extraLines = lines.length - 1;
+  const suffix = extraLines > 0 ? ` (+${extraLines} line${extraLines === 1 ? "" : "s"})` : "";
+
+  const available = maxLen - suffix.length;
+  if (firstLine.length <= available) {
+    return `${firstLine}${suffix}`;
+  }
+  if (available <= 1) {
+    return `${firstLine.slice(0, Math.max(0, maxLen - 1)).trimEnd()}…`;
+  }
+  return `${firstLine.slice(0, available - 1).trimEnd()}…${suffix}`;
 }
 
 async function loadInitialGitignore(root: string, startDir: string, enabled: boolean): Promise<GitignoreMatcher> {
@@ -824,7 +852,7 @@ export function createMcpServer(
           logActivity(
             cfg,
             "run_command",
-            displayCmd.slice(0, 80),
+            formatCommandForLog(displayCmd),
             t0,
             "exit 0",
             formatOutputPreview(cleaned)
@@ -856,7 +884,7 @@ export function createMcpServer(
           logActivity(
             cfg,
             "run_command",
-            displayCmd.slice(0, 80),
+            formatCommandForLog(displayCmd),
             t0,
             `exit ${exitLabel}`,
             formatOutputPreview(parts.slice(1).join("\n"))
@@ -909,7 +937,7 @@ export function createMcpServer(
 
         const useShell = policy.mode === "turbo" || policy.mode === "full";
         const info = processManager.start(command, args, safeCwd, safeEnv, useShell);
-        logActivity(cfg, "start_process", `${info.id} ${displayCmd.slice(0, 60)}`, t0, `pid ${info.pid ?? "?"}`);
+        logActivity(cfg, "start_process", `${info.id} ${formatCommandForLog(displayCmd, 60)}`, t0, `pid ${info.pid ?? "?"}`);
         return {
           content: [{ type: "text", text: `Started ${info.id} (pid ${info.pid ?? "unknown"}): ${info.command}` }],
         };
