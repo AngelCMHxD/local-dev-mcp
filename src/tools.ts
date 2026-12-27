@@ -416,6 +416,7 @@ export function createMcpServer(
                 }
                 continue;
               }
+              if (!e.isFile()) continue;
               if (!patternFilter(relPosix)) continue;
               if (lines.length >= maxEntries) {
                 omitted++;
@@ -794,7 +795,16 @@ export function createMcpServer(
         }
 
         const target = await resolveWritablePath(cfg, workspace, filePath);
-        const current = await fs.readFile(target, "utf8");
+        const stat = await fs.stat(target);
+        if (!stat.isFile()) throw new Error("Target is not a regular file.");
+        if (stat.size > MAX_FILE_BYTES) {
+          throw new Error(`File exceeds ${MAX_FILE_BYTES} byte limit (${stat.size} bytes).`);
+        }
+        const rawBuf = await fs.readFile(target);
+        if (isBinaryBuffer(rawBuf)) {
+          throw new Error(`Refusing to edit binary file (${stat.size} bytes).`);
+        }
+        const current = rawBuf.toString("utf8");
         const { updated, totalReplacements } = applyEditsToContent(current, editList);
         if (Buffer.byteLength(updated, "utf8") > MAX_FILE_BYTES) {
           throw new Error(`Edit exceeds ${MAX_FILE_BYTES} byte limit.`);
@@ -932,6 +942,9 @@ export function createMcpServer(
         const effectiveTimeout = timeoutMs ?? CMD_TIMEOUT_MS;
         const workspaceRoot = getWorkspaceRoot(cfg, workspace);
         const safeCwd = await resolveExistingPath(cfg, workspace, cwd);
+        if (!(await fs.stat(safeCwd)).isDirectory()) {
+          throw new Error(`Working directory "${cwd}" is not a directory.`);
+        }
         const displayCmd = [command, ...args].join(" ");
         const policy = getEffectiveWorkspacePolicy(cfg, workspace);
         const safeEnv = buildSafeEnv(policy.mode, cfg.stripAnsi);
@@ -1078,6 +1091,9 @@ export function createMcpServer(
           }
           const workspaceRoot = getWorkspaceRoot(cfg, workspace);
           const safeCwd = await resolveExistingPath(cfg, workspace, cwd);
+          if (!(await fs.stat(safeCwd)).isDirectory()) {
+            throw new Error(`Working directory "${cwd}" is not a directory.`);
+          }
           const displayCmd = [command, ...args].join(" ");
           const policy = getEffectiveWorkspacePolicy(cfg, workspace);
           const safeEnv = buildSafeEnv(policy.mode, cfg.stripAnsi);

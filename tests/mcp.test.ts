@@ -727,6 +727,24 @@ describe("MCP tools optimizations", () => {
       await fs.rm(path.join(tmpDir, "a"), { recursive: true, force: true });
     }
 
+    // Pattern search skips symlinks (so workspace-escaping symlinks aren't emitted as matches)
+    const linkPath = path.join(tmpDir, "linked-match.ts");
+    let linkCreated = false;
+    try {
+      await fs.symlink(path.join(tmpDir, "src", "alpha.ts"), linkPath);
+      linkCreated = true;
+    } catch {
+      // Symlinks may require elevated privileges on Windows
+    }
+    if (linkCreated) {
+      try {
+        const resLink = await client.callTool("list_files", { pattern: "linked-match.ts" });
+        expect(resLink.content[0].text).toBe("No matching files found.");
+      } finally {
+        await fs.unlink(linkPath).catch(() => {});
+      }
+    }
+
     const none = await client.callTool("list_files", { pattern: "*.rs" });
     expect(none.content[0].text).toBe("No matching files found.");
     await client.close();
@@ -981,6 +999,40 @@ describe("MCP tools optimizations", () => {
       .stat(path.join(tmpDir, "should_not_create"))
       .then(() => true, () => false);
     expect(createdFile).toBe(false);
+
+    // edit_file rejects binary files before decoding/editing
+    const binPath = path.join(tmpDir, "temp-bin.dat");
+    await fs.writeFile(binPath, Buffer.from([0x41, 0x42, 0x00, 0x43, 0x44]));
+    try {
+      const binEdit = await client.callTool("edit_file", {
+        filePath: "temp-bin.dat",
+        oldText: "AB",
+        newText: "XY",
+      });
+      expect(binEdit.isError).toBe(true);
+      expect(binEdit.content[0].text).toContain("binary file");
+    } finally {
+      await fs.unlink(binPath).catch(() => {});
+    }
+
+    // run_command and process(action="start") reject non-directory cwd with a clear error
+    const badRunCwd = await client.callTool("run_command", {
+      command: "echo",
+      args: ["hi"],
+      cwd: "src/alpha.ts",
+    });
+    expect(badRunCwd.isError).toBe(true);
+    expect(badRunCwd.content[0].text).toContain("is not a directory");
+
+    const badProcCwd = await client.callTool("process", {
+      action: "start",
+      command: "echo",
+      args: ["hi"],
+      cwd: "src/alpha.ts",
+    });
+    expect(badProcCwd.isError).toBe(true);
+    expect(badProcCwd.content[0].text).toContain("is not a directory");
+
     await client.close();
   });
 
