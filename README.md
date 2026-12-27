@@ -93,9 +93,12 @@ All permission checks are enforced locally by the server (Gemini Web browser pro
 
 Even in `auto` and `turbo` modes, the server enforces layered anti-accidental-deletion protections:
 
-- **Recoverable soft-delete (`delete_file`):** Moves deleted files to `~/.local-dev-mcp/trash/<workspace>/<timestamp>-<id>/<relative-path>` (customizable via `MCP_TRASH_DIR`) instead of permanently unlinking them. Storing backups outside the workspace keeps `git status` clean and prevents the model from deleting its own backups in jailed modes.
+- **Recoverable soft-delete (`delete_file`):** Moves deleted files to `~/.local-dev-mcp/trash/<workspace>/<timestamp>-<id>/<relative-path>` (customizable via `MCP_TRASH_DIR`, or set `MCP_TRASH_DIR=off` for direct unlink) and auto-prunes entries older than 14 days (capped at 200 per workspace).
 - **Safe file moves (`move_file`):** Only operates on regular files and refuses to silently overwrite an existing destination (while still allowing Windows case-only renames).
 - **Strict path jail:** Enforces per-workspace `mode` overrides, blocks symlink escapes (including internal symlinks into `.git`), blocks NTFS alternate data streams (`::$DATA`), normalizes case/trailing dots on Windows, and protects `.git`, `.env*`, `.mcp-tokens.json`, `.mcp-config.json`, and the workspace root itself.
+- **Two-tier command safety guard (`run_command` & `process`):**
+  - *Hard-blocked:* Disk/OS-level wipers (`format`, `diskpart`, `mkfs*`, `dd of=/dev/...`, `shutdown`, etc.) and exact critical system roots (`/`, `C:\`, `~`, `/etc`, `C:\Windows`) in all modes. In jailed modes (`review`, `auto`, `turbo`), also blocks out-of-workspace deletes/moves/redirections, workspace-root wipes (`rm -rf *`, `del *.*`), `.git`/`.env*`/MCP-state modifications, chained `cd` escapes, wrapped/nested shells (`bash -lc`, `cmd /c`, `sudo`/`env`/`timeout`), and encoded PowerShell commands.
+  - *Approval-escalated (jailed modes):* High-risk but occasionally legitimate dev commands (`git reset --hard`, `git clean -f`, `git push --force`, `rsync --delete`, `robocopy /MIR`, `find -exec rm`, `xargs rm`) prompt for terminal confirmation even in `auto`/`turbo` modes (and are denied automatically in headless mode).
 
 ## Available Tools
 
@@ -180,7 +183,7 @@ Bun automatically loads `.env` files in the project root:
 - `MCP_CLIPBOARD=0` — Disable automatic clipboard copy for the `/mcp` URL and pairing code.
 - `MCP_VERBOSE=1` — Start with verbose terminal logs and diff previews enabled.
 - `MCP_DISABLE_TOOLS` — Comma-separated tool names to omit from registration.
-- `MCP_TRASH_DIR` — Directory where `delete_file` stores recoverable soft-deleted files (default: `~/.local-dev-mcp/trash`).
+- `MCP_TRASH_DIR` — Directory where `delete_file` stores recoverable soft-deleted files (default: `~/.local-dev-mcp/trash`; set `off` or `0` to disable trash and unlink directly).
 - `MCP_CONFIG` — Path to YAML config file (default: `./config.yaml`).
 
 ## Project Structure
@@ -195,6 +198,7 @@ Bun automatically loads `.env` files in the project root:
 │   ├── auth.ts        # AuthStore (.mcp-tokens.json), OAuth 2.1 routes & Bearer middleware
 │   ├── auth-page.ts   # OAuth approval/error HTML templates & standalone preview server
 │   ├── clipboard.ts   # Cross-platform clipboard writer & one-shot pairing code helper
+│   ├── command-guard.ts # Two-tier command safety guard for run_command & process
 │   ├── config.ts      # CLI flag parsing, YAML/JSON config loader & workspace parser
 │   ├── diff.ts        # Zero-dependency compact diff formatter for verbose logs & approvals
 │   ├── jail.ts        # Multi-workspace path/symlink jail & command preset validator

@@ -16,6 +16,7 @@ import {
 } from "../src/auth.ts";
 import { renderAuthErrorPage, renderAuthorizePage } from "../src/auth-page.ts";
 import { copyToClipboard, getClipboardCommands, SmartClipboard } from "../src/clipboard.ts";
+import { evaluateCommandSafety } from "../src/command-guard.ts";
 import {
   extractWorkspaceOverrides,
   loadYamlConfig,
@@ -32,7 +33,9 @@ import {
   isCommandInPresets,
   isReadOnlyGit,
   matchesCustomPresetRule,
+  pruneTrashDir,
   resolveExistingPath,
+  resolveTrashDir,
   resolveWritablePath,
 } from "../src/jail.ts";
 import {
@@ -54,10 +57,14 @@ import { ProcessManager } from "../src/processes.ts";
 import { formatCommandForLog } from "../src/tools.ts";
 import { cyclePermissionMode } from "../src/tui.ts";
 import { loadBuiltInPresets } from "../src/presets.ts";
-import type { CommandPreset, PermissionMode, RuntimeConfig } from "../src/types.ts";
+import type { ApprovalFn, CommandPreset, PermissionMode, RuntimeConfig } from "../src/types.ts";
 
-async function createTestClient(cfg: RuntimeConfig, processManager?: ProcessManager) {
-  const server = createMcpServer(cfg, async () => true, processManager);
+async function createTestClient(
+  cfg: RuntimeConfig,
+  processManager?: ProcessManager,
+  approvalFn: ApprovalFn = async () => true
+) {
+  const server = createMcpServer(cfg, approvalFn, processManager);
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   let nextId = 1;
   const pending = new Map<number, { resolve: (val: any) => void; reject: (err: Error) => void }>();
@@ -996,6 +1003,176 @@ describe("MCP tools optimizations", () => {
     } finally {
       await client.close();
       await fs.rm(trashRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("trash supports MCP_TRASH_DIR=off direct unlink and prunes aged or excess entries", async () => {
+    expect(resolveTrashDir("off")).toBeNull();
+    expect(resolveTrashDir("0")).toBeNull();
+    expect(resolveTrashDir("false")).toBeNull();
+
+    // Direct unlink when trashDir is disabled
+    const directClient = await createTestClient(makeRuntimeCfg({ mode: "turbo", trashDir: "off" }));
+    try {
+      await fs.writeFile(path.join(tmpDir, "direct-del.txt"), "bye");
+      const res = await directClient.callTool("delete_file", { filePath: "direct-del.txt" });
+      expect(res.isError).toBeUndefined();
+      expect(res.content[0].text).toBe("Deleted direct-del.txt");
+      const exists = await fs.stat(path.join(tmpDir, "direct-del.txt")).then(() => true, () => false);
+      expect(exists).toBe(false);
+    } finally {
+      await directClient.close();
+    }
+
+    // Prune aged & excess trash entries
+    const wsTrash = await fs.mkdtemp(path.join(os.tmpdir(), "mcp-prune-test-"));
+    try {
+      const now = Date.now();
+      const oldDir = path.join(wsTrash, "old-entry");
+      const keep1 = path.join(wsTrash, "keep-1");
+      const keep2 = path.join(wsTrash, "keep-2");
+      const keep3 = path.join(wsTrash, "keep-3");
+      for (const d of [oldDir, keep1, keep2, keep3]) {
+        await fs.mkdir(d, { recursive: true });
+      }
+      const oldTime = new Date(now - 20 * 24 * 60 * 60 * 1000);
+      await fs.utimes(oldDir, oldTime, oldTime);
+      await fs.utimes(keep1, new Date(now - 3000), new Date(now - 3000));
+      await fs.utimes(keep2, new Date(now - 2000), new Date(now - 2000));
+      await fs.utimes(keep3, new Date(now - 1000), new Date(now - 1000));
+
+      const removed = await pruneTrashDir(wsTrash, { maxAgeMs: 14 * 24 * 60 * 60 * 1000, maxEntries: 2, nowMs: now });
+      expect(removed).toBe(2); // oldDir (aged) + keep1 (excess oldest)
+      const remaining = (await fs.readdir(wsTrash)).sort();
+      expect(remaining).toEqual(["keep-2", "keep-3"]);
+    } finally {
+      await fs.rm(wsTrash, { recursive: true, force: true });
+    }
+  });
+
+  test("two-tier command guard blocks catastrophic/jail-escaping commands, escalates risky dev commands, and avoids false positives", async () => {
+    const blockedCases: Array<[string, string[]]> = [
+      ["rm -rf /", []],
+      ["rm -rf ~", []],
+      ["rm -rf ~/", []],
+      ["rm -rf ~/*", []],
+      ["rmdir /s /q C:\\", []],
+      ["Remove-Item -Recurse -Force D:\\", []],
+      ["del /f /s /q C:\\*", []],
+      ["echo ok && rm -rf ~", []],
+      ["rm", ["-rf", ".."]],
+      ["rm", ["-rf", "."]],
+      ["rm", ["-rf", ".git"]],
+      ["rm", ["-rf", ".GIT"]],
+      ["rm", [".env"]],
+      ["rm", [".mcp-tokens.json"]],
+      ["rm", [".mcp-config.json"]],
+      ["format C:", []],
+      ["diskpart", []],
+      ["dd if=/dev/zero of=/dev/sda", []],
+      ["cmd", ["/c", "rmdir /s /q C:\\Windows"]],
+      ["rm -rf *", []],
+      ["del /f /q *.*", []],
+      ["rm -rf .*", []],
+      ["cd .. && rm -rf app", []],
+      ["(cd .. && rm -rf app)", []],
+      ["echo pwn > ../outside.txt", []],
+      ["echo pwn > .git/config", []],
+      ["echo SECRET=1 > .env", []],
+      ["echo x > .mcp-tokens.json", []],
+      ["echo $(rm -rf ..)", []],
+      ["echo `rm -rf /`", []],
+      ["FOO=1 rm -rf /", []],
+      ["env rm -rf ..", []],
+      ["sudo rm -rf /", []],
+      ["timeout 10 rm -rf ..", []],
+      ['bash -lc "rm -rf /"', []],
+      ['cmd /c"rmdir /s /q C:\\"', []],
+      ["powershell", ["-EncodedCommand", "ZQBjAGgAbwA="]],
+      ["r^m^d^i^r /s /q C:\\", []],
+      ["Remove-Item", ["-Path:C:\\Windows", "-Recurse", "-Force"]],
+      ["git", ["-C", "..", "status"]],
+      ["find", [".", "-delete"]],
+      ["find", ["..", "-name", "*.tmp", "-delete"]],
+      ["mv", ["src/alpha.ts", "../outside.ts"]],
+      ["mv", [".git", "backup"]],
+      ["mv", [".env", "leak.txt"]],
+      // Compound command: block MUST win over confirm
+      ["git reset --hard && rm -rf /", []],
+    ];
+
+    for (const [cmd, args] of blockedCases) {
+      const verdict = evaluateCommandSafety(cmd, args, tmpDir, tmpDir, "turbo");
+      expect(verdict.action).toBe("block");
+    }
+
+    // Tier 2: risky dev commands escalate to "confirm" in jailed modes (and allow in full)
+    const confirmCases: Array<[string, string[]]> = [
+      ["git", ["clean", "-fdx"]],
+      ["git", ["clean", "-f"]],
+      ["git", ["reset", "--hard"]],
+      ["git", ["push", "--force"]],
+      ["git", ["push", "-f", "origin", "main"]],
+      ["robocopy", ["empty", "target", "/MIR"]],
+      ["rsync", ["-a", "--delete", "a/", "b/"]],
+      ["find", [".", "-exec", "rm", "-rf", "{}", "+"]],
+      ["echo foo | xargs rm -rf", []],
+    ];
+    for (const [cmd, args] of confirmCases) {
+      expect(evaluateCommandSafety(cmd, args, tmpDir, tmpDir, "turbo").action).toBe("confirm");
+      expect(evaluateCommandSafety(cmd, args, tmpDir, tmpDir, "full").action).toBe("allow");
+    }
+
+    // False-positive regression checks (all fixed vs PR #3)
+    const allowedInTurbo: Array<[string, string[]]> = [
+      ["rm", ["-rf", "dist/cache"]],
+      ["bun", ["run", "format"]],
+      ["git", ["clean", "-n"]],
+      ["git", ["push", "--force-with-lease"]],
+      ["echo ok > dist/out.log", []],
+      ["echo ok > /dev/null", []],
+      ["echo ok 2>&1", []],
+      // mv into workspace root (.) as destination
+      ["mv", ["src/alpha.ts", "."]],
+      // filtered find . -delete
+      ["find", [".", "-name", "*.tmp", "-delete"]],
+      // scoped subshell cd .. does NOT leak to sibling command
+      ["(cd .. && ls) && rm -rf dist/cache", []],
+      // escaped double quote inside double quotes does NOT break redirection parsing
+      ['echo "hello \\" > ../outside.txt"', []],
+    ];
+    for (const [cmd, args] of allowedInTurbo) {
+      expect(evaluateCommandSafety(cmd, args, tmpDir, tmpDir, "turbo").action).toBe("allow");
+    }
+
+    // Subpaths under ~ / $HOME are allowed in full mode (only exact ~ / $HOME is catastrophic)
+    expect(evaluateCommandSafety("rm ~/my-project/tmp.log", [], tmpDir, tmpDir, "full").action).toBe("allow");
+    expect(evaluateCommandSafety("echo hi > ~/test.log", [], tmpDir, tmpDir, "full").action).toBe("allow");
+    expect(evaluateCommandSafety("rm -rf ~", [], tmpDir, tmpDir, "full").action).toBe("block");
+    expect(evaluateCommandSafety("rm ~/my-project/tmp.log", [], tmpDir, tmpDir, "turbo").action).toBe("block");
+
+    // End-to-end MCP check: Tier 1 hard-blocked, Tier 2 prompts and respects denial/approval
+    const prompts: string[] = [];
+    const denyClient = await createTestClient(makeRuntimeCfg({ mode: "turbo" }), undefined, async (key, summary) => {
+      prompts.push(`${key}|${summary}`);
+      return false;
+    });
+    try {
+      const blocked = await denyClient.callTool("run_command", { command: "rm -rf /" });
+      expect(blocked.isError).toBe(true);
+      expect(blocked.content[0].text).toMatch(/Blocked dangerous command/i);
+      expect(prompts.length).toBe(0);
+
+      const deniedConfirm = await denyClient.callTool("run_command", {
+        command: "git",
+        args: ["reset", "--hard"],
+      });
+      expect(deniedConfirm.isError).toBe(true);
+      expect(deniedConfirm.content[0].text).toMatch(/Destructive command denied/i);
+      expect(prompts.length).toBe(1);
+      expect(prompts[0]).toContain("destructive:git-reset-hard|");
+    } finally {
+      await denyClient.close();
     }
   });
 });

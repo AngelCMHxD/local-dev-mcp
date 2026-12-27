@@ -311,9 +311,71 @@ export function truncate(text: string, maxChars = MAX_OUTPUT_CHARS): string {
   return truncateText(text, maxChars, "tail");
 }
 
+export const DEFAULT_TRASH_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
+export const DEFAULT_TRASH_MAX_ENTRIES = 200;
+
 export function getDefaultTrashDir(): string {
   const fromEnv = process.env.MCP_TRASH_DIR?.trim();
   return fromEnv ? path.resolve(fromEnv) : path.join(os.homedir(), ".local-dev-mcp", "trash");
+}
+
+export function resolveTrashDir(override?: string): string | null {
+  const raw = (override ?? process.env.MCP_TRASH_DIR)?.trim();
+  if (raw !== undefined && raw !== "") {
+    if (/^(?:0|false|off|none)$/i.test(raw)) return null;
+    return path.resolve(raw);
+  }
+  return path.join(os.homedir(), ".local-dev-mcp", "trash");
+}
+
+export async function pruneTrashDir(
+  wsTrashDir: string,
+  opts?: { maxAgeMs?: number; maxEntries?: number; nowMs?: number }
+): Promise<number> {
+  const maxAgeMs = opts?.maxAgeMs ?? DEFAULT_TRASH_MAX_AGE_MS;
+  const maxEntries = opts?.maxEntries ?? DEFAULT_TRASH_MAX_ENTRIES;
+  const nowMs = opts?.nowMs ?? Date.now();
+
+  let entries: Array<{ fullPath: string; mtimeMs: number }> = [];
+  try {
+    const names = await fs.readdir(wsTrashDir);
+    const stats = await Promise.all(
+      names.map(async (name) => {
+        const fullPath = path.join(wsTrashDir, name);
+        try {
+          const st = await fs.stat(fullPath);
+          return { fullPath, mtimeMs: st.mtimeMs };
+        } catch {
+          return null;
+        }
+      })
+    );
+    entries = stats.filter((e): e is { fullPath: string; mtimeMs: number } => e !== null);
+  } catch {
+    return 0;
+  }
+
+  let removed = 0;
+  const kept: Array<{ fullPath: string; mtimeMs: number }> = [];
+  for (const entry of entries) {
+    if (nowMs - entry.mtimeMs > maxAgeMs) {
+      await fs.rm(entry.fullPath, { recursive: true, force: true }).catch(() => {});
+      removed++;
+    } else {
+      kept.push(entry);
+    }
+  }
+
+  if (kept.length > maxEntries) {
+    kept.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    const excess = kept.length - maxEntries;
+    for (let i = 0; i < excess; i++) {
+      await fs.rm(kept[i]!.fullPath, { recursive: true, force: true }).catch(() => {});
+      removed++;
+    }
+  }
+
+  return removed;
 }
 
 export async function moveFileToTrash(
@@ -334,7 +396,8 @@ export async function moveFileToTrash(
       ? path.basename(targetPath)
       : rel;
 
-  const trashDest = path.join(trashRoot, safeWs, `${stamp}-${nonce}`, safeRel);
+  const wsTrashDir = path.join(trashRoot, safeWs);
+  const trashDest = path.join(wsTrashDir, `${stamp}-${nonce}`, safeRel);
   await fs.mkdir(path.dirname(trashDest), { recursive: true, mode: 0o700 });
 
   try {
@@ -347,6 +410,9 @@ export async function moveFileToTrash(
       throw err;
     }
   }
+
+  // Best-effort cleanup of aged/excess trash entries so disk usage stays bounded
+  void pruneTrashDir(wsTrashDir).catch(() => {});
 
   return trashDest;
 }

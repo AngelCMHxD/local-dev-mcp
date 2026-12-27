@@ -26,7 +26,8 @@ Follow this workflow whenever modifying or inspecting local codebases through th
 - After making code changes, run typechecking and relevant tests via `run_command` to confirm nothing broke. Pass `timeoutMs` (up to `300000`) for slower builds or full test suites instead of retrying timed-out runs.
 - Use `process` (`action: "start"`) only for long-running servers/watchers that won't exit on their own. When polling logs with `action: "output"`, pass a small `tailLines` value (e.g. `20`–`50`) and `onlyNew: true` on repeat checks so you don't re-read old output, and always call `action: "stop"` when you're done.
 - If a command fails, inspect the error output, fix the root cause, and re-run verification before reporting completion.
-- If a tool call or command is denied by the user (in `review` mode) or blocked by the allowlist (in `auto` mode), do **not** retry it blindly—state what was blocked and either ask the user to run it manually or propose a safer alternative.
+- Never run destructive shell or git commands (`rm -rf`, `git clean -f`, `git reset --hard`, `git push --force`, `robocopy /MIR`, `rsync --delete`, or shell redirections overwriting sensitive/out-of-workspace files) without explicit user confirmation.
+- If a tool call or command is denied by the user (in `review` mode), blocked by the allowlist (in `auto` mode), or blocked by safety guards, do **not** retry it blindly or work around the guard—state what was blocked and either ask the user to run it manually or propose a safer alternative.
 
 ## 4. Keep Responses Concise
 - Do not paste entire file contents back into chat when the changes are already written to disk. Don't write diffs or files onto chat unless the user asks for them.

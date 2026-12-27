@@ -4,6 +4,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { evaluateCommandSafety } from "./command-guard.ts";
 import { computeCompactDiff, formatDiffForTerminal, formatDiffStats } from "./diff.ts";
 import {
   getEffectiveWorkspacePolicy,
@@ -14,6 +15,7 @@ import {
   isSensitiveMcpStateFile,
   moveFileToTrash,
   resolveExistingPath,
+  resolveTrashDir,
   resolveWritablePath,
 } from "./jail.ts";
 import {
@@ -818,9 +820,15 @@ export function createMcpServer(
           throw new Error("Refusing to delete: target is not a regular file.");
         }
         await requireWriteApproval("delete_file", `delete_file ${filePath}`, undefined, workspace);
+        const trashDir = resolveTrashDir(cfg.trashDir);
+        if (!trashDir) {
+          await fs.unlink(target);
+          logActivity(cfg, "delete_file", filePath, t0);
+          return { content: [{ type: "text", text: `Deleted ${filePath}` }] };
+        }
         const wsName = workspace || cfg.defaultWorkspace;
         const wsRoot = getWorkspaceRoot(cfg, workspace);
-        const trashDest = await moveFileToTrash(target, wsRoot, wsName, cfg.trashDir);
+        const trashDest = await moveFileToTrash(target, wsRoot, wsName, trashDir);
         logActivity(cfg, "delete_file", `${filePath} -> trash`, t0);
         return { content: [{ type: "text", text: `Moved ${filePath} to recoverable trash: ${trashDest}` }] };
       }
@@ -897,12 +905,25 @@ export function createMcpServer(
       async ({ workspace, command, args, cwd, timeoutMs }) => {
         const t0 = Date.now();
         const effectiveTimeout = timeoutMs ?? CMD_TIMEOUT_MS;
+        const workspaceRoot = getWorkspaceRoot(cfg, workspace);
         const safeCwd = await resolveExistingPath(cfg, workspace, cwd);
         const displayCmd = [command, ...args].join(" ");
         const policy = getEffectiveWorkspacePolicy(cfg, workspace);
         const safeEnv = buildSafeEnv(policy.mode, cfg.stripAnsi);
 
-        if (policy.mode === "review") {
+        const safety = evaluateCommandSafety(command, args, safeCwd, workspaceRoot, policy.mode);
+        if (safety.action === "block") {
+          throw new Error(`Blocked dangerous command: ${safety.reason}`);
+        }
+        if (safety.action === "confirm") {
+          const ok = await requestApproval(
+            `destructive:${safety.category}`,
+            `Destructive command (${safety.reason}): ${displayCmd}`
+          );
+          if (!ok) {
+            throw new Error(`Destructive command denied (${safety.reason}): ${displayCmd}`);
+          }
+        } else if (policy.mode === "review") {
           if (!isReadOnlyGit(command, args)) {
             const ok = await requestApproval(`cmd:${command}`, `run_command: ${displayCmd}`);
             if (!ok) throw new Error(`Command denied by user: ${displayCmd}`);
@@ -1030,12 +1051,25 @@ export function createMcpServer(
           if (!command || !command.trim()) {
             throw new Error("action=\"start\" requires command.");
           }
+          const workspaceRoot = getWorkspaceRoot(cfg, workspace);
           const safeCwd = await resolveExistingPath(cfg, workspace, cwd);
           const displayCmd = [command, ...args].join(" ");
           const policy = getEffectiveWorkspacePolicy(cfg, workspace);
           const safeEnv = buildSafeEnv(policy.mode, cfg.stripAnsi);
 
-          if (policy.mode === "review") {
+          const safety = evaluateCommandSafety(command, args, safeCwd, workspaceRoot, policy.mode);
+          if (safety.action === "block") {
+            throw new Error(`Blocked dangerous command: ${safety.reason}`);
+          }
+          if (safety.action === "confirm") {
+            const ok = await requestApproval(
+              `destructive:${safety.category}`,
+              `Destructive background command (${safety.reason}): ${displayCmd}`
+            );
+            if (!ok) {
+              throw new Error(`Destructive command denied (${safety.reason}): ${displayCmd}`);
+            }
+          } else if (policy.mode === "review") {
             const ok = await requestApproval(`cmd:${command}`, `process start: ${displayCmd}`);
             if (!ok) throw new Error(`Process start denied by user: ${displayCmd}`);
           } else if (policy.mode === "auto") {
