@@ -9,7 +9,7 @@ Follow this workflow whenever modifying or inspecting local codebases through th
 
 ## 1. Orient First (Low-Token Discovery)
 1. Check workspace names and mode from the tool descriptions or call `list_workspaces` when unsure which workspace to target—individual workspaces may have their own `mode` or `presets` overrides.
-2. Use `list_files` with `depth` (e.g. `depth: 2` or `3`) to map project structure in a single call instead of walking folders one-by-one.
+2. Use `list_files` with `depth` (e.g. `depth: 2` or `3`) to map project structure in a single call, or pass `pattern` (e.g. `"*.ts,*.tsx"`) to locate files by name without spawning shell commands.
 3. Use `search_files` with `include` (e.g. `"*.ts,*.tsx"`), `filesOnly: true` for broad sweeps, or `contextLines: 2` to inspect hits without extra `read_file` calls.
 4. Pass `startLine` and `endLine` to `read_file` whenever inspecting large files (`endLine: 0` reads through EOF past the default cap)—if a read is capped, follow the returned `startLine` continuation hint instead of re-reading from line 1.
 5. Batch independent read-only calls concurrently, or pass `files: [...]` to `read_file` to read up to 15 files/ranges in a single call.

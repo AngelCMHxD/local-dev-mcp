@@ -96,6 +96,125 @@ export function truncateText(
   return `${text.slice(0, headEnd)}\n\n...[omitted ${omitted.length} chars (~${omittedLines} lines)]...\n\n${text.slice(tailStart)}`;
 }
 
+export interface BatchReadEntry {
+  filePath: string;
+  text: string;
+}
+
+function truncateBatchEntry(text: string, budget: number): string {
+  if (text.length <= budget) return text;
+  if (budget <= 0) return "";
+
+  const firstNl = text.indexOf("\n");
+  const headerLine = firstNl === -1 ? text : text.slice(0, firstNl);
+
+  // Reserve room for continuation suffix; refine once we know the cut point
+  const reserve = 84;
+  if (budget <= Math.max(headerLine.length + 12, reserve + 16)) {
+    const cut = Math.max(1, budget - 3);
+    return `${text.slice(0, cut)}...`;
+  }
+
+  let cut = budget - reserve;
+  const nl = text.lastIndexOf("\n", cut);
+  if (nl >= firstNl && nl >= Math.floor(cut * 0.5)) {
+    cut = nl;
+  }
+
+  const kept = text.slice(0, cut);
+  const omittedChars = text.length - kept.length;
+  const lastLineStart = kept.lastIndexOf("\n") + 1;
+  const lastLine = kept.slice(lastLineStart);
+  const lineMatch = /^(\d+): /.exec(lastLine);
+  const continueHint = lineMatch ? `; pass startLine=${Number(lineMatch[1]) + 1} to continue` : "";
+  const note = `\n...[batch cap: omitted ${omittedChars} chars${continueHint}]`;
+
+  if (kept.length + note.length <= budget) {
+    return `${kept}${note}`;
+  }
+
+  const maxKept = Math.max(1, budget - note.length);
+  const safeNl = kept.lastIndexOf("\n", maxKept);
+  const safeKept = safeNl >= firstNl ? kept.slice(0, safeNl) : kept.slice(0, maxKept);
+  const finalOmitted = text.length - safeKept.length;
+  const safeLastLine = safeKept.slice(safeKept.lastIndexOf("\n") + 1);
+  const safeMatch = /^(\d+): /.exec(safeLastLine);
+  const safeHint = safeMatch ? `; pass startLine=${Number(safeMatch[1]) + 1} to continue` : "";
+  return `${safeKept}\n...[batch cap: omitted ${finalOmitted} chars${safeHint}]`;
+}
+
+/**
+ * Formats batch read_file results with water-filling fair-share budgeting so one large file
+ * never starves smaller files later in the batch.
+ */
+export function formatBatchReadOutput(
+  entries: ReadonlyArray<BatchReadEntry>,
+  maxChars: number
+): string {
+  if (entries.length === 0) return "";
+  const joined = entries.map((e) => e.text).join("\n\n");
+  if (maxChars <= 0 || joined.length <= maxChars) return joined;
+  if (entries.length === 1) return truncateText(entries[0]!.text, maxChars);
+
+  const sepChars = (entries.length - 1) * 2;
+  const contentBudget = maxChars - sepChars;
+
+  // Extremely tiny cap where per-file headers cannot comfortably fit: fall back with explicit summary
+  if (contentBudget < entries.length * 60) {
+    const truncatedFiles: string[] = [];
+    const omittedFiles: string[] = [];
+    let offset = 0;
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i]!;
+      const start = offset + (i === 0 ? 0 : 2);
+      const end = start + entry.text.length;
+      if (end > maxChars) {
+        if (start < maxChars) truncatedFiles.push(entry.filePath);
+        else omittedFiles.push(entry.filePath);
+      }
+      offset = end;
+    }
+    const uniqueTruncated = [...new Set(truncatedFiles)];
+    const uniqueOmitted = [...new Set(omittedFiles.filter((f) => !uniqueTruncated.includes(f)))];
+    const notes: string[] = [];
+    if (uniqueTruncated.length > 0) notes.push(`truncated: ${uniqueTruncated.join(", ")}`);
+    if (uniqueOmitted.length > 0) notes.push(`omitted: ${uniqueOmitted.join(", ")}`);
+    const suffix = notes.length > 0 ? `; ${notes.join("; ")} — re-read with startLine/endLine` : "";
+    return `${joined.slice(0, maxChars)}\n\n...[truncated ${joined.length - maxChars} chars${suffix}]`;
+  }
+
+  // Water-filling: short entries keep 100%, leftover budget redistributes to oversized entries
+  const budgets = new Array<number>(entries.length).fill(0);
+  const remaining = new Set<number>(entries.map((_, i) => i));
+  let pool = contentBudget;
+
+  while (remaining.size > 0) {
+    const share = Math.floor(pool / remaining.size);
+    let freed = false;
+    for (const idx of remaining) {
+      const len = entries[idx]!.text.length;
+      if (len <= share) {
+        budgets[idx] = len;
+        pool -= len;
+        remaining.delete(idx);
+        freed = true;
+      }
+    }
+    if (!freed) {
+      const count = remaining.size;
+      const baseShare = Math.floor(pool / count);
+      let extra = pool - baseShare * count;
+      for (const idx of remaining) {
+        budgets[idx] = baseShare + (extra > 0 ? 1 : 0);
+        if (extra > 0) extra--;
+      }
+      remaining.clear();
+    }
+  }
+
+  return entries.map((e, i) => truncateBatchEntry(e.text, budgets[i]!)).join("\n\n");
+}
+
 export function compressCommandOutput(
   text: string,
   maxChars: number,
@@ -257,23 +376,29 @@ function splitTopLevelCommas(input: string): string[] {
   return parts;
 }
 
-export function compileIncludeFilter(include?: string): ((relPosixPath: string) => boolean) | null {
-  if (!include || !include.trim()) return null;
+export function expandIncludePatterns(include?: string): string[] {
+  if (!include || !include.trim()) return [];
   const rawTokens = splitTopLevelCommas(include)
     .map((s) => s.trim().replace(/\\/g, "/"))
     .filter(Boolean);
-  if (rawTokens.length === 0) return null;
-
-  const matchers: Array<{ hasSlash: boolean; re: RegExp }> = [];
+  const expanded: string[] = [];
   for (const token of rawTokens) {
-    for (const expanded of expandSimpleBraces(token)) {
-      const cleaned = expanded.replace(/^\.\//, "").replace(/^\/+/, "");
-      matchers.push({
-        hasSlash: cleaned.includes("/"),
-        re: globToRegExp(cleaned),
-      });
+    for (const item of expandSimpleBraces(token)) {
+      const cleaned = item.replace(/^\.\//, "").replace(/^\/+/, "");
+      if (cleaned) expanded.push(cleaned);
     }
   }
+  return expanded;
+}
+
+export function compileIncludeFilter(include?: string): ((relPosixPath: string) => boolean) | null {
+  const expanded = expandIncludePatterns(include);
+  if (expanded.length === 0) return null;
+
+  const matchers = expanded.map((cleaned) => ({
+    hasSlash: cleaned.includes("/"),
+    re: globToRegExp(cleaned),
+  }));
 
   return (relPosixPath: string) => {
     const base = path.posix.basename(relPosixPath);

@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import path from "node:path";
 import { promisify } from "node:util";
 import { isSensitiveEnvFile } from "./jail.ts";
-import { isBinaryExtension, isNoisySearchFile } from "./optimize.ts";
+import { expandIncludePatterns, isBinaryExtension, isNoisySearchFile } from "./optimize.ts";
 import { IGNORED_DIRS, IGNORED_SEARCH_FILES, MAX_FILE_BYTES, type ExecError } from "./types.ts";
 
 const execFileAsync = promisify(execFile);
@@ -24,6 +24,7 @@ export interface RipgrepSearchOptions {
   contextLines: number;
   maxResults: number;
   blockSensitiveEnv: boolean;
+  include?: string;
   includeFilter: ((relPosix: string) => boolean) | null;
 }
 
@@ -45,7 +46,36 @@ export async function isRipgrepAvailable(): Promise<boolean> {
   return rgAvailableCache;
 }
 
-function buildRgArgs(opts: RipgrepSearchOptions): string[] {
+export function buildRipgrepIncludeGlobs(
+  include: string | undefined,
+  root: string,
+  startDir: string
+): string[] {
+  const expanded = expandIncludePatterns(include);
+  if (expanded.length === 0) return [];
+
+  const relStart = path.relative(root, startDir).replace(/\\/g, "/");
+  if (relStart.startsWith("..") || path.isAbsolute(relStart)) return [];
+
+  const globs: string[] = [];
+  for (const pat of expanded) {
+    if (!pat.includes("/")) {
+      globs.push(pat);
+    } else if (relStart === "" || pat.startsWith("**/")) {
+      globs.push(pat);
+    } else if (pat.startsWith(`${relStart}/`)) {
+      const stripped = pat.slice(relStart.length + 1);
+      if (stripped) globs.push(stripped);
+    } else {
+      // Cannot safely express all path-based include globs relative to startDir;
+      // fall back to JS post-filtering so we never produce false negatives.
+      return [];
+    }
+  }
+  return globs;
+}
+
+export function buildRgArgs(opts: RipgrepSearchOptions): string[] {
   const args: string[] = [
     "--ignore-case",
     "--color=never",
@@ -60,14 +90,21 @@ function buildRgArgs(opts: RipgrepSearchOptions): string[] {
     args.push("--no-require-git");
   }
 
+  // Positive include globs MUST come before negative exclusions using the same flag (--iglob),
+  // because ripgrep applies --iglob flags after --glob flags regardless of CLI order.
+  for (const glob of buildRipgrepIncludeGlobs(opts.include, opts.root, opts.startDir)) {
+    args.push(`--iglob=${glob}`);
+  }
+
   for (const dir of IGNORED_DIRS) {
-    args.push(`--glob=!${dir}/**`);
+    args.push(`--iglob=!${dir}/**`);
   }
   for (const file of IGNORED_SEARCH_FILES) {
-    args.push(`--glob=!${file}`);
+    args.push(`--iglob=!${file}`);
   }
+  args.push("--iglob=!*.min.js", "--iglob=!*.min.css", "--iglob=!*.js.map", "--iglob=!*.css.map");
   if (opts.blockSensitiveEnv) {
-    args.push("--glob=!.env", "--glob=!.env.*");
+    args.push("--iglob=!.env", "--iglob=!.env.*");
   }
 
   if (opts.filesOnly) {

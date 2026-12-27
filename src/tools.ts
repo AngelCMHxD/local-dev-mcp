@@ -19,6 +19,7 @@ import {
   cleanCommandOutput,
   compileIncludeFilter,
   compressCommandOutput,
+  formatBatchReadOutput,
   GitignoreMatcher,
   isBinaryBuffer,
   isBinaryExtension,
@@ -299,20 +300,30 @@ export function createMcpServer(
       "list_files",
       {
         title: "List workspace files",
-        description: "List directory entries (optionally recursive via depth). Skips ignored dirs and .gitignore.",
+        description:
+          "List directory entries (recursive via depth, optional filename glob via pattern). Skips ignored dirs and .gitignore.",
         inputSchema: z.object({
           workspace: workspaceField,
           dir: z.string().default(".").describe("Relative directory"),
-          depth: z.number().int().min(1).max(5).default(1).describe("Tree depth (1-5)"),
+          depth: z
+            .number()
+            .int()
+            .min(1)
+            .max(5)
+            .optional()
+            .describe("Tree depth 1-5 (default 1, or 5 when pattern is set)"),
+          pattern: z.string().optional().describe("Glob filter for file names (e.g. \"*.ts,*.tsx\")"),
           maxEntries: z.number().int().min(1).max(500).default(200).describe("Max entries"),
         }),
         annotations: readAnnotations,
       },
-      async ({ workspace, dir, depth, maxEntries }) => {
+      async ({ workspace, dir, depth, pattern, maxEntries }) => {
         const t0 = Date.now();
         const target = await resolveExistingPath(cfg, workspace, dir);
         const root = getWorkspaceRoot(cfg, workspace);
         const initialMatcher = await loadInitialGitignore(root, target, cfg.respectGitignore);
+        const effectiveDepth = depth ?? (pattern ? 5 : 1);
+        const patternFilter = compileIncludeFilter(pattern);
 
         const lines: string[] = [];
         let omitted = 0;
@@ -334,6 +345,26 @@ export function createMcpServer(
               continue;
             }
 
+            if (patternFilter) {
+              if (isDir) {
+                if (currentDepth < effectiveDepth) {
+                  const childMatcher = cfg.respectGitignore
+                    ? await matcher.extendFromDir(full, root)
+                    : matcher;
+                  await walk(full, currentDepth + 1, childMatcher);
+                }
+                continue;
+              }
+              if (!patternFilter(relPosix)) continue;
+              if (lines.length >= maxEntries) {
+                omitted++;
+                continue;
+              }
+              const relFromTarget = path.relative(target, full).replace(/\\/g, "/");
+              lines.push(cfg.compactOutput ? relFromTarget : `[file] ${relFromTarget}`);
+              continue;
+            }
+
             if (lines.length >= maxEntries) {
               omitted++;
               continue;
@@ -345,7 +376,7 @@ export function createMcpServer(
               lines.push(`${indent}${isDir ? "[dir]" : "[file]"} ${e.name}`);
             }
 
-            if (isDir && currentDepth < depth) {
+            if (isDir && currentDepth < effectiveDepth) {
               const childMatcher = cfg.respectGitignore
                 ? await matcher.extendFromDir(full, root)
                 : matcher;
@@ -356,8 +387,10 @@ export function createMcpServer(
 
         await walk(target, 1, initialMatcher);
         if (omitted > 0) lines.push(`...[+${omitted} more entries omitted]`);
-        logActivity(cfg, "list_files", `${dir} (depth=${depth}, ${lines.length} entries)`, t0);
-        return { content: [{ type: "text", text: truncateText(lines.join("\n") || "(empty directory)", cfg.maxOutputChars) }] };
+        const detail = `${dir} (depth=${effectiveDepth}${pattern ? `, pattern=${pattern}` : ""}, ${lines.length} entries)`;
+        logActivity(cfg, "list_files", detail, t0);
+        const emptyMsg = patternFilter ? "No matching files found." : "(empty directory)";
+        return { content: [{ type: "text", text: truncateText(lines.join("\n") || emptyMsg, cfg.maxOutputChars) }] };
       }
     );
   }
@@ -385,7 +418,8 @@ export function createMcpServer(
         const t0 = Date.now();
         const startDir = await resolveExistingPath(cfg, workspace, dir);
         const root = getWorkspaceRoot(cfg, workspace);
-        const initialMatcher = await loadInitialGitignore(root, startDir, cfg.respectGitignore);
+        const policy = getEffectiveWorkspacePolicy(cfg, workspace);
+        const blockSensitiveEnv = policy.mode !== "full";
         const includeFilter = compileIncludeFilter(include);
         const regex = isRegex ? new RegExp(pattern, "i") : null;
         const needle = pattern.toLowerCase();
@@ -399,7 +433,8 @@ export function createMcpServer(
           filesOnly,
           contextLines,
           maxResults,
-          blockSensitiveEnv: cfg.mode !== "full",
+          blockSensitiveEnv,
+          include,
           includeFilter,
         });
 
@@ -426,7 +461,7 @@ export function createMcpServer(
                 : matcher;
               await walk(full, childMatcher);
             } else if (e.isFile()) {
-              if (cfg.mode !== "full" && isSensitiveEnvFile(e.name)) continue;
+              if (blockSensitiveEnv && isSensitiveEnvFile(e.name)) continue;
               if (isBinaryExtension(e.name) || isNoisySearchFile(e.name)) continue;
               if (includeFilter && !includeFilter(relPosix)) continue;
 
@@ -506,6 +541,7 @@ export function createMcpServer(
           grouped = rgResult.grouped;
           totalCollected = rgResult.totalCollected;
         } else {
+          const initialMatcher = await loadInitialGitignore(root, startDir, cfg.respectGitignore);
           await walk(startDir, initialMatcher);
         }
 
@@ -580,14 +616,17 @@ export function createMcpServer(
                   item.startLine,
                   item.endLine
                 );
-                return text;
+                return { filePath: item.filePath, text };
               } catch (err) {
-                return `[${item.filePath} · ERROR: ${(err as Error).message}]`;
+                return {
+                  filePath: item.filePath,
+                  text: `[${item.filePath} · ERROR: ${(err as Error).message}]`,
+                };
               }
             })
           );
           logActivity(cfg, "read_file", `${files.length} file(s)`, t0);
-          return { content: [{ type: "text", text: truncateText(results.join("\n\n"), cfg.maxOutputChars) }] };
+          return { content: [{ type: "text", text: formatBatchReadOutput(results, cfg.maxOutputChars) }] };
         }
 
         if (!filePath) {

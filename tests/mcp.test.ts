@@ -38,12 +38,13 @@ import {
   collapseRepeatedLines,
   compileIncludeFilter,
   compressCommandOutput,
+  formatBatchReadOutput,
   GitignoreMatcher,
   truncateText,
 } from "../src/optimize.ts";
 import { createMcpServer } from "../src/tools.ts";
 import { computeCompactDiff, formatDiffForTerminal, formatDiffStats } from "../src/diff.ts";
-import { isRipgrepAvailable, searchWithRipgrep } from "../src/ripgrep.ts";
+import { buildRgArgs, buildRipgrepIncludeGlobs, isRipgrepAvailable, searchWithRipgrep } from "../src/ripgrep.ts";
 import { extractCloudflaredUrl, parseTunnelProvider } from "../src/tunnel.ts";
 import { ProcessManager } from "../src/processes.ts";
 import { cyclePermissionMode } from "../src/tui.ts";
@@ -537,7 +538,7 @@ describe("MCP tools optimizations", () => {
     await customClient.close();
   });
 
-  test("list_files supports compact recursive tree and respects .gitignore", async () => {
+  test("list_files supports compact recursive tree, filename pattern filter, and respects .gitignore", async () => {
     const client = await createTestClient(makeRuntimeCfg());
     const res = await client.callTool("list_files", { depth: 3 });
     const text = res.content[0].text as string;
@@ -546,6 +547,17 @@ describe("MCP tools optimizations", () => {
     expect(text).toContain("    beta.md");
     expect(text).not.toContain("ignored_dir");
     expect(text).not.toContain("debug.log");
+
+    // Pattern search walks recursively by default (depth 5) and returns relative file paths only
+    const matched = await client.callTool("list_files", { pattern: "*.{ts,md}" });
+    const matchedText = matched.content[0].text as string;
+    expect(matchedText).toContain("src/alpha.ts");
+    expect(matchedText).toContain("src/nested/beta.md");
+    expect(matchedText).not.toContain("src/long.txt");
+    expect(matchedText).not.toContain("ignored_dir");
+
+    const none = await client.callTool("list_files", { pattern: "*.rs" });
+    expect(none.content[0].text).toBe("No matching files found.");
     await client.close();
   });
 
@@ -613,7 +625,7 @@ describe("MCP tools optimizations", () => {
     await client.close();
   });
 
-  test("read_file batches reads via files[] and isolates per-file errors", async () => {
+  test("read_file batches reads via files[], isolates per-file errors, and fairly budgets large batches", async () => {
     const client = await createTestClient(makeRuntimeCfg({ maxReadLines: 5 }));
     const res = await client.callTool("read_file", {
       files: [
@@ -629,6 +641,35 @@ describe("MCP tools optimizations", () => {
     expect(missingArgs.isError).toBe(true);
     expect(missingArgs.content[0].text).toContain("Provide either filePath or a non-empty files array.");
     await client.close();
+
+    // Fair-share water-filling: a large first file must not starve a small second file
+    const budgetedClient = await createTestClient(makeRuntimeCfg({ maxOutputChars: 360, maxReadLines: 50 }));
+    const fairRes = await budgetedClient.callTool("read_file", {
+      files: [
+        { filePath: "src/long.txt", endLine: 0 },
+        { filePath: "src/nested/beta.md" },
+      ],
+    });
+    const fairText = fairRes.content[0].text as string;
+    expect(fairText).toContain("[src/long.txt");
+    expect(fairText).toContain("batch cap: omitted");
+    expect(fairText).toContain("pass startLine=");
+    expect(fairText).toContain("[src/nested/beta.md · lines 1-2 of 2]");
+    expect(fairText).toContain("tokenHit inside markdown");
+    await budgetedClient.close();
+
+    // Direct unit check on formatBatchReadOutput water-filling + tiny-cap fallback
+    const entries = [
+      { filePath: "big.ts", text: "[big.ts · lines 1-20 of 20]\n" + Array.from({ length: 20 }, (_, i) => `${i + 1}: ${"x".repeat(30)}`).join("\n") },
+      { filePath: "small.ts", text: "[small.ts · lines 1-1 of 1]\n1: tiny" },
+    ];
+    const fairOut = formatBatchReadOutput(entries, 300);
+    expect(fairOut).toContain("[small.ts · lines 1-1 of 1]\n1: tiny");
+    expect(fairOut).toContain("batch cap: omitted");
+    expect(fairOut.length).toBeLessThanOrEqual(300);
+
+    const tinyOut = formatBatchReadOutput(entries, 80);
+    expect(tinyOut).toContain("omitted: small.ts");
   });
 
   test("edit_file supports atomic multi-edits, CRLF preservation, and literal $& replacement", async () => {
@@ -760,12 +801,39 @@ describe("ripgrep search backend", () => {
         contextLines: 1,
         maxResults: 20,
         blockSensitiveEnv: true,
+        include: "*.ts,.env*",
         includeFilter: compileIncludeFilter("*.ts,.env*"),
       });
 
       expect(res).not.toBeNull();
       const files = res!.grouped.map((g) => g.rel).sort();
       expect(files).toEqual(["a.ts"]);
+
+      // Verify --iglob arguments are forwarded before negative security/noise exclusions
+      const rgArgs = buildRgArgs({
+        root: tmpDir,
+        startDir: tmpDir,
+        pattern: "NEEDLE_TOKEN",
+        isRegex: false,
+        respectGitignore: true,
+        filesOnly: false,
+        contextLines: 0,
+        maxResults: 20,
+        blockSensitiveEnv: true,
+        include: "*.{ts,tsx}",
+        includeFilter: compileIncludeFilter("*.{ts,tsx}"),
+      });
+      const tsGlobIdx = rgArgs.indexOf("--iglob=*.ts");
+      const tsxGlobIdx = rgArgs.indexOf("--iglob=*.tsx");
+      const envExclIdx = rgArgs.indexOf("--iglob=!.env");
+      expect(tsGlobIdx).toBeGreaterThan(-1);
+      expect(tsxGlobIdx).toBeGreaterThan(-1);
+      expect(envExclIdx).toBeGreaterThan(tsxGlobIdx);
+      expect(rgArgs).toContain("--iglob=!*.min.js");
+
+      // Subdirectory prefix stripping and safe fallback for cross-dir path globs
+      expect(buildRipgrepIncludeGlobs("src/*.ts", "/repo", "/repo/src")).toEqual(["*.ts"]);
+      expect(buildRipgrepIncludeGlobs("other/*.ts", "/repo", "/repo/src")).toEqual([]);
 
       const filesOnlyRes = await searchWithRipgrep({
         root: tmpDir,
