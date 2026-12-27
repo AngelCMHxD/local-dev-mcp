@@ -137,10 +137,7 @@ export const ALL_TOOL_NAMES = [
   "delete_file",
   "move_file",
   "run_command",
-  "start_process",
-  "list_processes",
-  "read_process_output",
-  "stop_process",
+  "process",
 ] as const;
 export const MAX_FILE_BYTES = 256 * 1024;
 export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;

@@ -55,8 +55,8 @@ import { cyclePermissionMode } from "../src/tui.ts";
 import { loadBuiltInPresets } from "../src/presets.ts";
 import type { CommandPreset, PermissionMode, RuntimeConfig } from "../src/types.ts";
 
-async function createTestClient(cfg: RuntimeConfig) {
-  const server = createMcpServer(cfg, async () => true);
+async function createTestClient(cfg: RuntimeConfig, processManager?: ProcessManager) {
+  const server = createMcpServer(cfg, async () => true, processManager);
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   let nextId = 1;
   const pending = new Map<number, { resolve: (val: any) => void; reject: (err: Error) => void }>();
@@ -615,13 +615,14 @@ describe("MCP tools optimizations", () => {
   test("disabledTools controls registered tool list while keeping all tools by default", async () => {
     const defaultClient = await createTestClient(makeRuntimeCfg());
     const defaultNames = (await defaultClient.listTools()).tools.map((t: any) => t.name);
-    expect(defaultNames.length).toBe(14);
+    expect(defaultNames.length).toBe(11);
     expect(defaultNames).toContain("read_file");
     expect(defaultNames).toContain("delete_file");
-    expect(defaultNames).toContain("start_process");
-    expect(defaultNames).toContain("list_processes");
-    expect(defaultNames).toContain("read_process_output");
-    expect(defaultNames).toContain("stop_process");
+    expect(defaultNames).toContain("process");
+    expect(defaultNames).not.toContain("start_process");
+    expect(defaultNames).not.toContain("list_processes");
+    expect(defaultNames).not.toContain("read_process_output");
+    expect(defaultNames).not.toContain("stop_process");
     expect(defaultNames).toContain("read_image");
     await defaultClient.close();
 
@@ -629,7 +630,7 @@ describe("MCP tools optimizations", () => {
       makeRuntimeCfg({ disabledTools: new Set(["delete_file", "move_file"]) })
     );
     const customNames = (await customClient.listTools()).tools.map((t: any) => t.name);
-    expect(customNames.length).toBe(12);
+    expect(customNames.length).toBe(9);
     expect(customNames).not.toContain("delete_file");
     expect(customNames).not.toContain("move_file");
     await customClient.close();
@@ -1100,12 +1101,15 @@ describe("tunnel helpers", () => {
   });
 });
 
-describe("ProcessManager", () => {
-  test("starts, reads buffered output, and stops a background process", async () => {
+describe("ProcessManager & unified process tool", () => {
+  test("starts, reads incremental onlyNew output, and stops a background process", async () => {
     const pm = new ProcessManager();
     const info = pm.start(
       "bun",
-      ["-e", "console.log('PROC_READY'); setInterval(() => {}, 5000);"],
+      [
+        "-e",
+        "console.log('PROC_FIRST'); setTimeout(() => console.log('PROC_SECOND'), 160); setInterval(() => {}, 5000);",
+      ],
       process.cwd(),
       process.env,
       false
@@ -1114,13 +1118,179 @@ describe("ProcessManager", () => {
     expect(info.running).toBe(true);
     expect(pm.list().some((p) => p.id === info.id)).toBe(true);
 
-    await new Promise((r) => setTimeout(r, 150));
-    const out = pm.readOutput(info.id);
-    expect(out.output).toContain("PROC_READY");
+    await new Promise((r) => setTimeout(r, 90));
+    const first = pm.readOutput(info.id, 80, true);
+    expect(first.output).toContain("PROC_FIRST");
+    expect(first.output).not.toContain("PROC_SECOND");
+    expect(first.droppedChars).toBe(0);
+
+    // Polling again immediately with onlyNew returns nothing
+    const empty = pm.readOutput(info.id, 80, true);
+    expect(empty.output).toBe("");
+
+    await new Promise((r) => setTimeout(r, 140));
+    const second = pm.readOutput(info.id, 80, true);
+    expect(second.output).toContain("PROC_SECOND");
+    expect(second.output).not.toContain("PROC_FIRST");
 
     pm.stop(info.id);
     await new Promise((r) => setTimeout(r, 100));
     pm.stopAll();
+  });
+
+  test("terminates shell-spawned child process groups cleanly on POSIX", async () => {
+    if (process.platform === "win32") return;
+    const pm = new ProcessManager();
+    const info = pm.start(
+      `bun -e "console.log('CHILD_PID=' + process.pid); setInterval(() => {}, 10000);"`,
+      [],
+      process.cwd(),
+      process.env,
+      true
+    );
+    try {
+      let childPid: number | null = null;
+      for (let i = 0; i < 20; i++) {
+        await new Promise((r) => setTimeout(r, 50));
+        const match = /CHILD_PID=(\d+)/.exec(pm.readOutput(info.id).output);
+        if (match) {
+          childPid = Number(match[1]);
+          break;
+        }
+      }
+      expect(childPid).not.toBeNull();
+
+      pm.stop(info.id);
+      let alive = true;
+      for (let i = 0; i < 15; i++) {
+        await new Promise((r) => setTimeout(r, 40));
+        try {
+          process.kill(childPid!, 0);
+        } catch {
+          alive = false;
+          break;
+        }
+      }
+      expect(alive).toBe(false);
+    } finally {
+      pm.stopAll();
+    }
+  });
+
+  test("unified process tool handles start/output/list/stop, compression, onlyNew, and validation", async () => {
+    const tmpDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "mcp-proc-tool-")));
+    const logScriptPath = path.join(tmpDir, "emit-logs.js");
+    await fs.writeFile(
+      logScriptPath,
+      [
+        "for (let i = 1; i <= 80; i++) {",
+        "  if (i === 35) console.log('TypeError: background_server_boom');",
+        "  else console.log('server log line ' + String(i).padStart(3, '0') + ' payload_padding_text');",
+        "}",
+      ].join("\n")
+    );
+
+    const makeProcCfg = (overrides: Partial<RuntimeConfig> = {}): RuntimeConfig => ({
+      port: 3456,
+      publicUrl: "https://example.com",
+      workspaces: new Map([["app", tmpDir]]),
+      defaultWorkspace: "app",
+      mode: "turbo",
+      presets: new Set(),
+      browserPrompts: false,
+      headless: true,
+      maxOutputChars: 900,
+      maxReadLines: 400,
+      respectGitignore: true,
+      stripAnsi: true,
+      compactOutput: true,
+      activityLog: false,
+      verboseLog: false,
+      disabledTools: new Set(),
+      ...overrides,
+    });
+
+    const pm = new ProcessManager();
+    const client = await createTestClient(makeProcCfg(), pm);
+    try {
+      // Validation errors
+      const noCmd = await client.callTool("process", { action: "start" });
+      expect(noCmd.isError).toBe(true);
+      expect(noCmd.content[0].text).toContain('action="start" requires command');
+
+      const noId = await client.callTool("process", { action: "output" });
+      expect(noId.isError).toBe(true);
+      expect(noId.content[0].text).toContain('action="output" requires processId');
+
+      const emptyList = await client.callTool("process", { action: "list" });
+      expect(emptyList.content[0].text).toBe("No background processes started.");
+
+      // Start script that emits 80 lines including a middle diagnostic
+      const started = await client.callTool("process", {
+        action: "start",
+        command: "bun",
+        args: ["emit-logs.js"],
+      });
+      const match = /Started ([^\s(]+)/.exec(started.content[0].text as string);
+      expect(match).toBeTruthy();
+      const procId = match![1]!;
+
+      await new Promise((r) => setTimeout(r, 350));
+
+      const outRes = await client.callTool("process", {
+        action: "output",
+        processId: procId,
+        tailLines: 200,
+      });
+      const outText = outRes.content[0].text as string;
+      expect(outText).toContain(`[${procId} · `);
+      expect(outText).toContain("server log line 001");
+      expect(outText).toContain("server log line 080");
+      expect(outText).toContain("TypeError: background_server_boom");
+      expect(outText).toContain("extracted 1 diagnostic line(s):");
+
+      // onlyNew after full read reports no new output
+      const onlyNewRes = await client.callTool("process", {
+        action: "output",
+        processId: procId,
+        onlyNew: true,
+      });
+      expect(onlyNewRes.content[0].text).toContain("· new]");
+      expect(onlyNewRes.content[0].text).toContain("(no new output)");
+
+      // Re-read with compactOutput=false to verify --no-compact reversibility
+      const plainClient = await createTestClient(makeProcCfg({ compactOutput: false }), pm);
+      try {
+        const plainRes = await plainClient.callTool("process", {
+          action: "output",
+          processId: procId,
+          tailLines: 200,
+        });
+        const plainText = plainRes.content[0].text as string;
+        expect(plainText).toContain("server log line 001");
+        expect(plainText).toContain("server log line 080");
+        expect(plainText).not.toContain("extracted ");
+      } finally {
+        await plainClient.close();
+      }
+
+      // Stop already-exited process reports cleanly
+      const stopRes = await client.callTool("process", { action: "stop", processId: procId });
+      expect(stopRes.content[0].text).toContain(procId);
+
+      // List enforces maxOutputChars
+      const tinyClient = await createTestClient(makeProcCfg({ maxOutputChars: 30 }), pm);
+      try {
+        const cappedList = await tinyClient.callTool("process", { action: "list" });
+        expect(cappedList.content[0].text).toContain("...[truncated ");
+      } finally {
+        await tinyClient.close();
+      }
+    } finally {
+      pm.stopAll();
+      await client.close();
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });
 

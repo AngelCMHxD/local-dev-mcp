@@ -11,7 +11,7 @@ A local Model Context Protocol (MCP) server that gives any Streamable HTTP MCP c
 - **Multi-workspace folder jail:** Expose one or more named directories with symlink/traversal blocking and write protection.
 - **Four permission modes:** Choose between `review`, `auto`, `turbo`, and `full` (unrestricted) at startup.
 - **Interactive TUI + headless mode:** Configure via prompts on boot, or pass CLI flags / `.env` variables with `--yes` to run programmatically.
-- **Token- & call-optimized toolset:** 9 lean tools featuring recursive `.gitignore`-aware trees, grouped regex/glob search, single or batched (`files[]`) line-capped reads, atomic multi-edits (`edits[]`), ANSI-stripped head+tail command output, and a live terminal activity log—all configurable.
+- **Token- & call-optimized toolset:** 11 lean tools featuring recursive `.gitignore`-aware trees, grouped regex/glob search, single or batched (`files[]`) line-capped reads, atomic multi-edits (`edits[]`), unified background process management, ANSI-stripped diagnostic-aware command output, and a live terminal activity log—all configurable.
 
 ## Quick Start
 
@@ -91,10 +91,7 @@ All permission checks are enforced locally by the server (Gemini Web browser pro
 | `delete_file` | Delete a single file. |
 | `move_file` | Move or rename a file within a workspace. |
 | `run_command` | Execute a command governed by the active permission mode (supports optional `timeoutMs` up to 5 min), with ANSI/progress cleanup, deduplicated stderr on errors, repeated-line collapsing, and diagnostic-aware head+tail truncation. |
-| `start_process` | Start a long-running background process (e.g., dev server) governed by permission mode. |
-| `list_processes` | List background processes started via `start_process` and their status. |
-| `read_process_output` | Read buffered stdout/stderr output and status of a background process. |
-| `stop_process` | Stop a background process started via `start_process`. |
+| `process` | Manage background processes (`action`: `start`, `output`, `stop`, `list`) governed by permission mode, with incremental `onlyNew` log polling, compressed output, and POSIX process-group cleanup. |
 | `read_image` | Read a workspace image (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`) as a base64 MCP image block. |
 
 ### Runtime Hotkeys (interactive TTY)
