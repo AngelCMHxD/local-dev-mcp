@@ -62,6 +62,21 @@ function formatOutputPreview(text: string, maxLines = 12): string {
   return process.stdout.isTTY ? `\x1b[2m${joined}\x1b[0m` : joined;
 }
 
+const MAX_BATCH_LOG_FILES = 8;
+
+export function formatBatchReadDetail(
+  files: ReadonlyArray<{ filePath: string }>,
+  maxShown = MAX_BATCH_LOG_FILES
+): string {
+  const names = Array.from(new Set(files.map((f) => f.filePath)));
+  if (names.length <= maxShown) {
+    return names.join(", ");
+  }
+  const shown = names.slice(0, maxShown).join(", ");
+  const remaining = names.length - maxShown;
+  return `${shown}, +${remaining} more (${names.length} files)`;
+}
+
 function logActivity(
   cfg: RuntimeConfig,
   tool: string,
@@ -586,7 +601,7 @@ export function createMcpServer(
               }
             })
           );
-          logActivity(cfg, "read_file", `${files.length} file(s)`, t0);
+          logActivity(cfg, "read_file", formatBatchReadDetail(files), t0);
           return { content: [{ type: "text", text: truncateText(results.join("\n\n"), cfg.maxOutputChars) }] };
         }
 
