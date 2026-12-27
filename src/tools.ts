@@ -875,95 +875,93 @@ export function createMcpServer(
     );
   }
 
-  // 10. start_process
-  if (isToolEnabled("start_process")) {
+  // 10. process (unified background process manager: start / output / stop / list)
+  if (isToolEnabled("process")) {
     server.registerTool(
-      "start_process",
+      "process",
       {
-        title: "Start background process",
-        description: "Start a long-running background process (e.g. dev server) governed by server permission mode.",
+        title: "Manage background processes",
+        description:
+          "Manage background processes: action=\"start\" (run long-lived cmd), \"output\" (read logs/status), \"stop\" (terminate), or \"list\" (show all).",
         inputSchema: z.object({
+          action: z.enum(["start", "output", "stop", "list"]).describe("Operation"),
           workspace: workspaceField,
-          command: z.string().describe("Executable (or shell command in turbo/full)"),
-          args: z.array(z.string()).default([]).describe("Arguments"),
-          cwd: z.string().default(".").describe("Working directory"),
+          command: z.string().optional().describe("Executable or shell command (for start)"),
+          args: z.array(z.string()).default([]).describe("Arguments (for start)"),
+          cwd: z.string().default(".").describe("Working directory (for start)"),
+          processId: z.string().optional().describe("Process ID (for output/stop)"),
+          tailLines: z.number().int().min(1).max(500).default(80).describe("Recent lines to return (for output)"),
+          onlyNew: z
+            .boolean()
+            .default(false)
+            .describe("Return only unread output since last check (for output)"),
         }),
         annotations: writeAnnotations,
       },
-      async ({ workspace, command, args, cwd }) => {
+      async ({ action, workspace, command, args, cwd, processId, tailLines, onlyNew }) => {
         const t0 = Date.now();
-        const safeCwd = await resolveExistingPath(cfg, workspace, cwd);
-        const displayCmd = [command, ...args].join(" ");
-        const policy = getEffectiveWorkspacePolicy(cfg, workspace);
-        const safeEnv = buildSafeEnv(policy.mode, cfg.stripAnsi);
 
-        if (policy.mode === "review") {
-          const ok = await requestApproval(`cmd:${command}`, `start_process: ${displayCmd}`);
-          if (!ok) throw new Error(`Process start denied by user: ${displayCmd}`);
-        } else if (policy.mode === "auto") {
-          if (!isCommandInPresets(policy.presets, command, args, cfg.customPresets)) {
-            const ok = await requestApproval(`cmd:${command}`, `Unlisted background command: ${displayCmd}`);
-            if (!ok) throw new Error(`Command "${displayCmd}" not in allowlist and was denied.`);
+        if (action === "list") {
+          const list = processManager.list();
+          logActivity(cfg, "process", `list (${list.length} process(es))`, t0);
+          if (list.length === 0) {
+            return { content: [{ type: "text", text: "No background processes started." }] };
           }
+          const lines = list.map((proc) => {
+            const state = proc.running ? "running" : `exited (${proc.exitCode ?? proc.signal ?? "unknown"})`;
+            return `- ${proc.id} [${state}] pid=${proc.pid ?? "?"}: ${proc.command}`;
+          });
+          return { content: [{ type: "text", text: truncateText(lines.join("\n"), cfg.maxOutputChars) }] };
         }
 
-        const useShell = policy.mode === "turbo" || policy.mode === "full";
-        const info = processManager.start(command, args, safeCwd, safeEnv, useShell);
-        logActivity(cfg, "start_process", `${info.id} ${displayCmd.slice(0, 60)}`, t0, `pid ${info.pid ?? "?"}`);
-        return {
-          content: [{ type: "text", text: `Started ${info.id} (pid ${info.pid ?? "unknown"}): ${info.command}` }],
-        };
-      }
-    );
-  }
+        if (action === "start") {
+          if (!command || !command.trim()) {
+            throw new Error("action=\"start\" requires command.");
+          }
+          const safeCwd = await resolveExistingPath(cfg, workspace, cwd);
+          const displayCmd = [command, ...args].join(" ");
+          const policy = getEffectiveWorkspacePolicy(cfg, workspace);
+          const safeEnv = buildSafeEnv(policy.mode, cfg.stripAnsi);
 
-  // 11. read_process_output
-  if (isToolEnabled("read_process_output")) {
-    server.registerTool(
-      "read_process_output",
-      {
-        title: "Read background process output",
-        description: "Read buffered stdout/stderr output and status of a background process started via start_process.",
-        inputSchema: z.object({
-          processId: z.string().describe("Process ID returned by start_process"),
-          tailLines: z.number().int().min(1).max(500).default(80).describe("Number of recent lines to return"),
-        }),
-        annotations: readAnnotations,
-      },
-      async ({ processId, tailLines }) => {
-        const t0 = Date.now();
-        const res = processManager.readOutput(processId, tailLines);
-        const state = res.running ? "running" : `exited (${res.exitCode ?? res.signal ?? "unknown"})`;
-        const cleaned = cleanCommandOutput(res.output, cfg.stripAnsi);
-        logActivity(cfg, "read_process_output", `${processId} · ${state}`, t0);
-        return {
-          content: [
-            {
-              type: "text",
-              text: truncateText(`[${processId} · ${state}]\n${cleaned || "(no output yet)"}`, cfg.maxOutputChars),
-            },
-          ],
-        };
-      }
-    );
-  }
+          if (policy.mode === "review") {
+            const ok = await requestApproval(`cmd:${command}`, `process start: ${displayCmd}`);
+            if (!ok) throw new Error(`Process start denied by user: ${displayCmd}`);
+          } else if (policy.mode === "auto") {
+            if (!isCommandInPresets(policy.presets, command, args, cfg.customPresets)) {
+              const ok = await requestApproval(`cmd:${command}`, `Unlisted background command: ${displayCmd}`);
+              if (!ok) throw new Error(`Command "${displayCmd}" not in allowlist and was denied.`);
+            }
+          }
 
-  // 12. stop_process
-  if (isToolEnabled("stop_process")) {
-    server.registerTool(
-      "stop_process",
-      {
-        title: "Stop background process",
-        description: "Stop a background process started via start_process.",
-        inputSchema: z.object({
-          processId: z.string().describe("Process ID returned by start_process"),
-        }),
-        annotations: writeAnnotations,
-      },
-      async ({ processId }) => {
-        const t0 = Date.now();
+          const useShell = policy.mode === "turbo" || policy.mode === "full";
+          const info = processManager.start(command, args, safeCwd, safeEnv, useShell);
+          logActivity(cfg, "process", `start ${info.id} ${displayCmd.slice(0, 60)}`, t0, `pid ${info.pid ?? "?"}`);
+          return {
+            content: [{ type: "text", text: `Started ${info.id} (pid ${info.pid ?? "unknown"}): ${info.command}` }],
+          };
+        }
+
+        if (!processId) {
+          throw new Error(`action="${action}" requires processId.`);
+        }
+
+        if (action === "output") {
+          const res = processManager.readOutput(processId, tailLines, onlyNew);
+          const state = res.running ? "running" : `exited (${res.exitCode ?? res.signal ?? "unknown"})`;
+          const cleaned = cleanCommandOutput(res.output, cfg.stripAnsi);
+          const dropNote = res.droppedChars > 0 ? ` · ${res.droppedChars} chars overflowed buffer` : "";
+          const header = `[${processId} · ${state}${onlyNew ? " · new" : ""}${dropNote}]`;
+          const bodyBudget = cfg.maxOutputChars > 0 ? Math.max(1, cfg.maxOutputChars - header.length - 1) : 0;
+          const emptyMsg = onlyNew ? "(no new output)" : "(no output yet)";
+          const body = cleaned ? compressCommandOutput(cleaned, bodyBudget, cfg.compactOutput) : emptyMsg;
+          logActivity(cfg, "process", `output ${processId}${onlyNew ? " (new)" : ""} · ${state}`, t0);
+          return {
+            content: [{ type: "text", text: `${header}\n${body}` }],
+          };
+        }
+
         const info = processManager.stop(processId);
-        logActivity(cfg, "stop_process", processId, t0, info.running ? "SIGTERM sent" : "already exited");
+        logActivity(cfg, "process", `stop ${processId}`, t0, info.running ? "SIGTERM sent" : "already exited");
         return {
           content: [
             {
@@ -976,33 +974,7 @@ export function createMcpServer(
     );
   }
 
-  // 13. list_processes
-  if (isToolEnabled("list_processes")) {
-    server.registerTool(
-      "list_processes",
-      {
-        title: "List background processes",
-        description: "List all background processes started via start_process and their status.",
-        inputSchema: z.object({}),
-        annotations: readAnnotations,
-      },
-      async () => {
-        const t0 = Date.now();
-        const list = processManager.list();
-        logActivity(cfg, "list_processes", `${list.length} process(es)`, t0);
-        if (list.length === 0) {
-          return { content: [{ type: "text", text: "No background processes started." }] };
-        }
-        const lines = list.map((proc) => {
-          const state = proc.running ? "running" : `exited (${proc.exitCode ?? proc.signal ?? "unknown"})`;
-          return `- ${proc.id} [${state}] pid=${proc.pid ?? "?"}: ${proc.command}`;
-        });
-        return { content: [{ type: "text", text: lines.join("\n") }] };
-      }
-    );
-  }
-
-  // 14. read_image
+  // 11. read_image
   if (isToolEnabled("read_image")) {
     const IMAGE_MIME_TYPES: Record<string, string> = {
       ".png": "image/png",
