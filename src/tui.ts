@@ -2,6 +2,7 @@ import fsSync from "node:fs";
 import path from "node:path";
 import * as p from "@clack/prompts";
 import type { AuthStore } from "./auth.ts";
+import { copyToClipboard } from "./clipboard.ts";
 import {
   formatWorkspacesEnv,
   loadSavedConfig,
@@ -437,6 +438,7 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
       | "compactOutput"
       | "stripAnsi"
       | "activityLog"
+      | "clipboard"
       | "browserPrompts";
     const initialToggles: ToggleKey[] = [];
     if (opt.verboseLog) initialToggles.push("verboseLog");
@@ -444,6 +446,7 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
     if (opt.compactOutput) initialToggles.push("compactOutput");
     if (opt.stripAnsi) initialToggles.push("stripAnsi");
     if (opt.activityLog) initialToggles.push("activityLog");
+    if (opt.clipboard) initialToggles.push("clipboard");
     if (browserPrompts) initialToggles.push("browserPrompts");
 
     const enabledToggles = abortIfCancelled(
@@ -454,6 +457,7 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
         options: [
           { value: "activityLog", label: "Activity log", hint: "One-line per-tool log in terminal" },
           { value: "verboseLog", label: "Verbose log", hint: "Show diffs and command previews by default" },
+          { value: "clipboard", label: "Smart clipboard", hint: "Auto-copy MCP URL on boot & pairing code on /authorize" },
           { value: "respectGitignore", label: "Respect .gitignore", hint: "Skip ignored files in list/search" },
           { value: "compactOutput", label: "Compact output", hint: "Tree/grouped search & log compression" },
           { value: "stripAnsi", label: "Strip ANSI", hint: "Clean colors/progress bars & set NO_COLOR=1" },
@@ -464,6 +468,7 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
     const toggleSet = new Set(enabledToggles);
     opt.activityLog = toggleSet.has("activityLog");
     opt.verboseLog = toggleSet.has("verboseLog");
+    opt.clipboard = toggleSet.has("clipboard");
     opt.respectGitignore = toggleSet.has("respectGitignore");
     opt.compactOutput = toggleSet.has("compactOutput");
     opt.stripAnsi = toggleSet.has("stripAnsi");
@@ -522,6 +527,7 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
     compactOutput: opt.compactOutput,
     activityLog: opt.activityLog,
     verboseLog: opt.verboseLog,
+    clipboard: opt.clipboard,
     ...(opt.disabledTools.size > 0 ? { disabledTools: [...opt.disabledTools] } : { disabledTools: [] }),
   };
 
@@ -679,9 +685,16 @@ export function attachRuntimeHotkeys(cfg: RuntimeConfig, store?: AuthStore): Hot
       })();
       return;
     }
+    if (key === "c" || key === "C") {
+      const endpointUrl = `${cfg.publicUrl}/mcp`;
+      const copied = copyToClipboard(endpointUrl);
+      logHotkey(copied ? `[clipboard: copied ${endpointUrl}]` : `[clipboard unavailable · ${endpointUrl}]`);
+      return;
+    }
     if ((key === "p" || key === "P") && store) {
       const code = store.mintPairingCode();
-      console.log(`\nOne-time OAuth Pairing Code:\n  ${code}\n`);
+      const copied = cfg.clipboard && copyToClipboard(code);
+      console.log(`\nOne-time OAuth Pairing Code${copied ? " (copied to clipboard)" : ""}:\n  ${code}\n`);
       return;
     }
     if ((key === "r" || key === "R") && store) {
@@ -798,7 +811,7 @@ export function attachRuntimeHotkeys(cfg: RuntimeConfig, store?: AuthStore): Hot
       return;
     }
     if (key === "?" || key === "h" || key === "H") {
-      logHotkey("[hotkeys: v=verbose · m=cycle mode · f=toggle FULL (confirm) · w=workspaces · p=new pairing code · r=revoke sessions · Ctrl+C=stop]");
+      logHotkey("[hotkeys: v=verbose · m=cycle mode · f=toggle FULL (confirm) · w=workspaces · c=copy URL · p=new pairing code · r=revoke sessions · Ctrl+C=stop]");
     }
   };
 
