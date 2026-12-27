@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 
 const MAX_PROC_BUFFER_CHARS = 128 * 1024;
+const DEFAULT_MAX_EXITED_PROCS = 50;
 
 export interface ManagedProcessInfo {
   id: string;
@@ -50,6 +51,20 @@ function terminateProcess(entry: ManagedProcessEntry): void {
 export class ProcessManager {
   private readonly procs = new Map<string, ManagedProcessEntry>();
 
+  constructor(private readonly maxExitedProcs = DEFAULT_MAX_EXITED_PROCS) {}
+
+  private pruneExited(): void {
+    if (this.maxExitedProcs < 0) return;
+    const exitedIds: string[] = [];
+    for (const [id, entry] of this.procs.entries()) {
+      if (!entry.running) exitedIds.push(id);
+    }
+    const excess = exitedIds.length - this.maxExitedProcs;
+    for (let i = 0; i < excess; i++) {
+      this.procs.delete(exitedIds[i]!);
+    }
+  }
+
   start(
     command: string,
     args: string[],
@@ -93,8 +108,8 @@ export class ProcessManager {
       readCursor: 0,
     };
 
-    const append = (chunk: Buffer, prefix = "") => {
-      const text = prefix ? `${prefix}${chunk.toString("utf8")}` : chunk.toString("utf8");
+    const appendText = (text: string) => {
+      if (!text) return;
       entry.buffer += text;
       entry.totalChars += text.length;
       if (entry.buffer.length > MAX_PROC_BUFFER_CHARS) {
@@ -102,23 +117,46 @@ export class ProcessManager {
       }
     };
 
-    child.stdout?.on("data", (chunk: Buffer) => append(chunk));
-    child.stderr?.on("data", (chunk: Buffer) => append(chunk, "[stderr] "));
+    let stderrAtLineStart = true;
+    const appendStderr = (chunk: Buffer) => {
+      const text = chunk.toString("utf8");
+      if (!text) return;
+      let formatted = "";
+      if (stderrAtLineStart && entry.buffer.length > 0 && !entry.buffer.endsWith("\n")) {
+        formatted += "\n";
+      }
+      for (let i = 0; i < text.length; i++) {
+        const ch = text[i]!;
+        if (stderrAtLineStart) {
+          formatted += "[stderr] ";
+          stderrAtLineStart = false;
+        }
+        formatted += ch;
+        if (ch === "\n") {
+          stderrAtLineStart = true;
+        }
+      }
+      appendText(formatted);
+    };
+
+    child.stdout?.on("data", (chunk: Buffer) => appendText(chunk.toString("utf8")));
+    child.stderr?.on("data", appendStderr);
 
     child.once("exit", (code, signal) => {
       entry.running = false;
       entry.exitCode = code;
       entry.signal = signal;
+      this.pruneExited();
     });
 
     child.once("error", (err) => {
       entry.running = false;
-      const msg = `\n[error] ${err.message}`;
-      entry.buffer += msg;
-      entry.totalChars += msg.length;
+      appendText(`\n[error] ${err.message}`);
+      this.pruneExited();
     });
 
     this.procs.set(id, entry);
+    this.pruneExited();
     return this.toInfo(entry);
   }
 

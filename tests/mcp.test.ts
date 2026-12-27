@@ -1768,6 +1768,43 @@ describe("ProcessManager & unified process tool", () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("prunes oldest exited processes and aligns [stderr] prefix to line boundaries", async () => {
+    const pm = new ProcessManager(2);
+    const p1 = pm.start("bun", ["-e", "process.stderr.write('hel'); setTimeout(() => process.stderr.write('lo\\nline2\\n'), 30);"], process.cwd(), process.env, false);
+    const p2 = pm.start("bun", ["-e", "console.log('p2')"], process.cwd(), process.env, false);
+    const p3 = pm.start("bun", ["-e", "console.log('p3')"], process.cwd(), process.env, false);
+    const running = pm.start("bun", ["-e", "setInterval(() => {}, 5000)"], process.cwd(), process.env, false);
+
+    try {
+      await new Promise((r) => setTimeout(r, 250));
+      // Check stderr prefix wasn't inserted mid-word on split chunks (inspect p1 before another exit could prune it, or check a dedicated pm)
+      const ids = pm.list().map((p) => p.id);
+      // Max 2 exited processes retained + 1 running process = 3 total
+      expect(ids).toContain(running.id);
+      expect(ids.length).toBeLessThanOrEqual(3);
+      expect(ids).not.toContain(p1.id);
+      expect(ids).toContain(p2.id);
+      expect(ids).toContain(p3.id);
+
+      const pmErr = new ProcessManager();
+      const splitProc = pmErr.start(
+        "bun",
+        ["-e", "process.stderr.write('hel'); setTimeout(() => process.stderr.write('lo\\nsecond\\n'), 40);"],
+        process.cwd(),
+        process.env,
+        false
+      );
+      await new Promise((r) => setTimeout(r, 200));
+      const out = pmErr.readOutput(splitProc.id).output;
+      expect(out).toContain("[stderr] hello");
+      expect(out).toContain("[stderr] second");
+      expect(out).not.toContain("hel[stderr] lo");
+      pmErr.stopAll();
+    } finally {
+      pm.stopAll();
+    }
+  });
 });
 
 describe("read_image tool", () => {
