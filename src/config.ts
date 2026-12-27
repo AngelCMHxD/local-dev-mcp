@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fsSync from "node:fs";
 import path from "node:path";
 import {
@@ -295,12 +296,27 @@ export function loadYamlConfig(filePath = YAML_CONFIG_PATH): SavedConfig | null 
   return yamlToSavedConfig(parsed as YamlConfig);
 }
 
+export function writeFileAtomicSync(filePath: string, content: string, mode = 0o600): void {
+  const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  try {
+    fsSync.writeFileSync(tmpPath, content, { mode });
+    fsSync.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      fsSync.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup errors
+    }
+    throw err;
+  }
+}
+
 export function saveYamlConfig(yaml: YamlConfig, filePath = YAML_CONFIG_PATH): void {
   const header = "# Local Dev MCP configuration (CLI flags > env vars > config.yaml > defaults)\n";
   const body = Bun.YAML.stringify(yaml, null, 2);
-  fsSync.writeFileSync(filePath, `${header}${body}\n`, { mode: 0o600 });
+  writeFileAtomicSync(filePath, `${header}${body}\n`, 0o600);
 }
 
 export function saveConfig(config: SavedConfig, filePath = CONFIG_STORE_PATH): void {
-  fsSync.writeFileSync(filePath, JSON.stringify(config, null, 2), { mode: 0o600 });
+  writeFileAtomicSync(filePath, JSON.stringify(config, null, 2), 0o600);
 }

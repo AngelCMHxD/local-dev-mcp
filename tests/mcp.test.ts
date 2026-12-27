@@ -2062,14 +2062,16 @@ describe("OAuth HTTP integration", () => {
     expect(errHtml).toContain("Bad &#38; wrong");
   });
 
-  test("extractClientIp prefers cf-connecting-ip and right-most x-forwarded-for", () => {
-    expect(
-      extractClientIp({
-        headers: { "cf-connecting-ip": "203.0.113.9", "x-forwarded-for": "1.2.3.4, 5.6.7.8" },
-        ip: "127.0.0.1",
-        socket: { remoteAddress: "127.0.0.1" } as any,
-      })
-    ).toBe("203.0.113.9");
+  test("extractClientIp gates cf-connecting-ip on trustCloudflare and uses right-most x-forwarded-for", () => {
+    const cfReq = {
+      headers: { "cf-connecting-ip": "203.0.113.9", "x-forwarded-for": "1.2.3.4, 5.6.7.8" },
+      ip: "127.0.0.1",
+      socket: { remoteAddress: "127.0.0.1" } as any,
+    };
+    // Untrusted by default (prevents spoofing on Tailscale Funnel / non-Cloudflare proxies)
+    expect(extractClientIp(cfReq)).toBe("5.6.7.8");
+    // Trusted when explicitly behind Cloudflare
+    expect(extractClientIp(cfReq, true)).toBe("203.0.113.9");
 
     // Spoofed left-most entry must be ignored in favor of proxy-appended right-most entry
     expect(
@@ -2224,6 +2226,24 @@ describe("OAuth HTTP integration", () => {
         expect(store.findSessionByAccessToken(tok3.access_token, t0 + 25_000)).toBeUndefined();
         expect(store.findSessionByAccessToken(tok2.access_token, t0 + 25_000)).toBeUndefined();
 
+        // Metadata advertises client_secret_basic alongside none and client_secret_post
+        const metaRes = await fetch(`${base}/.well-known/oauth-authorization-server`);
+        const meta = (await metaRes.json()) as { token_endpoint_auth_methods_supported: string[] };
+        expect(meta.token_endpoint_auth_methods_supported).toContain("client_secret_basic");
+
+        // AuthStore.load() prunes expired sessions on startup and saves atomically
+        const bootStorePath = path.join(tmpDir, "boot-tokens.json");
+        const bootWriter = new AuthStore(bootStorePath);
+        const bootClient = bootWriter.registerClient({ redirect_uris: ["https://boot.test/cb"] })!;
+        const liveTok = bootWriter.issueSessionTokens(bootClient, undefined, Date.now());
+        const expiredTok = bootWriter.issueSessionTokens(bootClient, undefined, Date.now() - AuthStore.REFRESH_TOKEN_TTL_MS - 10_000);
+        expect(bootWriter.sessions.size).toBe(2);
+        const bootReader = new AuthStore(bootStorePath);
+        bootReader.load();
+        expect(bootReader.sessions.size).toBe(1);
+        expect(bootReader.findSessionByAccessToken(liveTok.access_token)).toBeDefined();
+        expect(bootReader.findSessionByRefreshToken(expiredTok.refresh_token)).toBeUndefined();
+
         // POST /register enforces rate limiting
         let sawRegister429 = false;
         for (let i = 0; i < 12; i++) {
@@ -2238,6 +2258,21 @@ describe("OAuth HTTP integration", () => {
           }
         }
         expect(sawRegister429).toBe(true);
+
+        // POST /token enforces rate limiting
+        let sawToken429 = false;
+        for (let i = 0; i < 65; i++) {
+          const r = await fetch(`${base}/token`, {
+            method: "POST",
+            headers: { "content-type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: "nonexistent" }),
+          });
+          if (r.status === 429) {
+            sawToken429 = true;
+            break;
+          }
+        }
+        expect(sawToken429).toBe(true);
       } finally {
         server.close();
       }

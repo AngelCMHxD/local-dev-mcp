@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fsSync from "node:fs";
 import type { Express, NextFunction, Request, Response } from "express";
 import { renderAuthErrorPage, renderAuthorizePage } from "./auth-page.ts";
+import { writeFileAtomicSync } from "./config.ts";
 import {
   TOKEN_STORE_PATH,
   type AuthCodeEntry,
@@ -60,12 +61,22 @@ export class AuthStore {
 
   constructor(private readonly storePath = TOKEN_STORE_PATH) {}
 
-  load(): void {
+  load(now = Date.now()): void {
     if (!fsSync.existsSync(this.storePath)) return;
     try {
       const raw = JSON.parse(fsSync.readFileSync(this.storePath, "utf8")) as PersistedAuthState;
       for (const [k, v] of Object.entries(raw.clients ?? {})) this.clients.set(k, v);
-      for (const s of raw.sessions ?? []) this.sessions.set(s.id, s);
+      let prunedExpired = false;
+      for (const s of raw.sessions ?? []) {
+        if (s.refreshExpMs !== undefined && s.refreshExpMs <= now) {
+          prunedExpired = true;
+          continue;
+        }
+        this.sessions.set(s.id, s);
+      }
+      if (prunedExpired) {
+        this.save();
+      }
     } catch (err) {
       console.warn("Warning: could not parse .mcp-tokens.json, starting fresh.", err);
     }
@@ -76,7 +87,7 @@ export class AuthStore {
       clients: Object.fromEntries(this.clients.entries()),
       sessions: [...this.sessions.values()],
     };
-    fsSync.writeFileSync(this.storePath, JSON.stringify(data, null, 2), { mode: 0o600 });
+    writeFileAtomicSync(this.storePath, JSON.stringify(data, null, 2), 0o600);
   }
 
   mintPairingCode(ttlMs = AuthStore.PAIRING_CODE_TTL_MS, now = Date.now()): string {
@@ -171,16 +182,6 @@ export class AuthStore {
 
   deleteCsrfToken(token: string | undefined): void {
     if (token) this.csrfTokens.delete(token);
-  }
-
-  consumeCsrfToken(
-    token: string | undefined,
-    expected: { client_id: string; redirect_uri: string; code_challenge: string },
-    now = Date.now()
-  ): boolean {
-    const valid = this.validateCsrfToken(token, expected, now);
-    if (token) this.csrfTokens.delete(token);
-    return valid;
   }
 
   pruneExpiredCsrfTokens(now = Date.now()): number {
@@ -298,9 +299,14 @@ export function extractTokenClientId(req: Pick<Request, "headers" | "body">): st
   }
 }
 
-export function extractClientIp(req: Pick<Request, "headers" | "ip" | "socket">): string {
-  const cfIp = asString(req.headers["cf-connecting-ip"])?.trim();
-  if (cfIp) return cfIp;
+export function extractClientIp(
+  req: Pick<Request, "headers" | "ip" | "socket">,
+  trustCloudflare = false
+): string {
+  if (trustCloudflare) {
+    const cfIp = asString(req.headers["cf-connecting-ip"])?.trim();
+    if (cfIp) return cfIp;
+  }
 
   const forwarded = asString(req.headers["x-forwarded-for"]);
   if (forwarded) {
@@ -330,14 +336,15 @@ export function applyOAuthSecurityHeaders(_req: Request, res: Response, next: Ne
   next();
 }
 
-export function createAuthorizeRateLimiter(maxAttempts = 10, windowMs = 60_000) {
-  return createIpRateLimiter(maxAttempts, windowMs, "html");
+export function createAuthorizeRateLimiter(maxAttempts = 10, windowMs = 60_000, trustCloudflare = false) {
+  return createIpRateLimiter(maxAttempts, windowMs, "html", trustCloudflare);
 }
 
 export function createIpRateLimiter(
   maxAttempts = 10,
   windowMs = 60_000,
-  responseFormat: "html" | "json" = "html"
+  responseFormat: "html" | "json" = "html",
+  trustCloudflare = false
 ) {
   const buckets = new Map<string, { count: number; resetMs: number }>();
   const MAX_BUCKETS = 1024;
@@ -354,7 +361,7 @@ export function createIpRateLimiter(
   };
 
   return (req: Request, res: Response, next: NextFunction): void => {
-    const key = extractClientIp(req);
+    const key = extractClientIp(req, trustCloudflare);
     const now = Date.now();
     if (buckets.size >= 256) {
       pruneBuckets(now);
@@ -419,12 +426,13 @@ export function registerOAuthRoutes(
       response_types_supported: ["code"],
       grant_types_supported: ["authorization_code", "refresh_token"],
       code_challenge_methods_supported: ["S256"],
-      token_endpoint_auth_methods_supported: ["none", "client_secret_post"],
+      token_endpoint_auth_methods_supported: ["none", "client_secret_post", "client_secret_basic"],
       authorization_response_iss_parameter_supported: true,
     });
   });
 
-  const registerLimiter = createIpRateLimiter(10, 60_000, "json");
+  const trustCloudflare = Boolean(hooks?.trustCloudflare);
+  const registerLimiter = createIpRateLimiter(10, 60_000, "json", trustCloudflare);
 
   app.post("/register", applyOAuthSecurityHeaders, registerLimiter, (req: Request, res: Response) => {
     const rawUris: unknown = req.body?.redirect_uris;
@@ -506,7 +514,7 @@ export function registerOAuthRoutes(
     });
   });
 
-  const authorizeLimiter = createAuthorizeRateLimiter();
+  const authorizeLimiter = createAuthorizeRateLimiter(10, 60_000, trustCloudflare);
 
   app.post("/authorize", applyOAuthSecurityHeaders, authorizeLimiter, (req: Request, res: Response) => {
     const client_id = asString(req.body?.client_id);
@@ -593,7 +601,9 @@ export function registerOAuthRoutes(
     res.redirect(302, redirect.toString());
   });
 
-  app.post("/token", applyOAuthSecurityHeaders, (req: Request, res: Response) => {
+  const tokenLimiter = createIpRateLimiter(60, 60_000, "json", trustCloudflare);
+
+  app.post("/token", applyOAuthSecurityHeaders, tokenLimiter, (req: Request, res: Response) => {
     const grant_type = asString(req.body?.grant_type);
     const client_id = extractTokenClientId(req);
     const code = asString(req.body?.code);
@@ -665,6 +675,7 @@ export function createBearerAuthMiddleware(publicUrl: string, store: AuthStore) 
 }
 
 export interface OAuthRouteHooks {
+  trustCloudflare?: boolean;
   onAuthorizePage?: (info: {
     pairingCode: string;
     clientId: string;

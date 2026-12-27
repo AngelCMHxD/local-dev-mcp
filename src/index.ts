@@ -69,7 +69,10 @@ async function main() {
   app.use(express.urlencoded({ extended: false }));
 
   const smartClipboard = new SmartClipboard(!cfg.headless && cfg.clipboard);
+  const trustCloudflare =
+    cfg.tunnel?.provider === "cloudflared" || cfg.publicUrl.toLowerCase().includes(".trycloudflare.com");
   registerOAuthRoutes(app, cfg.publicUrl, store, {
+    trustCloudflare,
     onAuthorizePage({ pairingCode, clientName, hostname }) {
       void smartClipboard.copyPairingCodeOnce(pairingCode).then((copied) => {
         if (copied) {
