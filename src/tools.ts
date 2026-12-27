@@ -4,6 +4,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import pkg from "../package.json";
 import { evaluateCommandSafety } from "./command-guard.ts";
 import { computeCompactDiff, formatDiffForTerminal, formatDiffStats } from "./diff.ts";
 import {
@@ -286,7 +287,7 @@ export function createMcpServer(
       : `available: ${wsNames.join(", ")}; default "${cfg.defaultWorkspace}"`;
 
   const server = new McpServer(
-    { name: "local-dev-mcp", version: "2.3.0" },
+    { name: pkg.name, version: pkg.version },
     {
       instructions: `Workspaces (${wsSummary}), mode: ${cfg.mode}. Read ranges with startLine/endLine or batch via read_file.files, batch edits via edit_file.edits, filter searches with include/filesOnly.`,
     }

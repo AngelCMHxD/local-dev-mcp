@@ -22,6 +22,8 @@ import {
   loadYamlConfig,
   normalizeYamlWorkspaces,
   parseCliArgs,
+  parsePermissionMode,
+  parsePort,
   parseWorkspaces,
   resolveOptimizationConfig,
   savedToYamlConfig,
@@ -1864,6 +1866,21 @@ describe("runtime hotkey helpers", () => {
     expect(cyclePermissionMode("auto")).toBe("turbo");
     expect(cyclePermissionMode("turbo")).toBe("review");
     expect(cyclePermissionMode("full")).toBe("review");
+  });
+
+  test("parsePort and parsePermissionMode validate boot inputs", () => {
+    expect(parsePort(undefined)).toBe(3456);
+    expect(parsePort("8080")).toBe(8080);
+    expect(parsePort(65535)).toBe(65535);
+    expect(() => parsePort("abc")).toThrow("Invalid port");
+    expect(() => parsePort(0)).toThrow("Invalid port");
+    expect(() => parsePort(70000)).toThrow("Invalid port");
+    expect(() => parsePort(true)).toThrow("Invalid port");
+
+    expect(parsePermissionMode(undefined)).toBe("auto");
+    expect(parsePermissionMode("TURBO")).toBe("turbo");
+    expect(parsePermissionMode("review")).toBe("review");
+    expect(() => parsePermissionMode("superadmin")).toThrow("Invalid mode");
   });
 });
 

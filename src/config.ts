@@ -36,6 +36,29 @@ export function parseCliArgs(argv: string[]): CliFlags {
   return flags;
 }
 
+export function parsePort(raw: unknown, fallback = 3456): number {
+  if (raw === undefined || raw === null || raw === "") return fallback;
+  if (typeof raw === "boolean") {
+    throw new Error(`Invalid port "${raw}". Expected an integer between 1 and 65535.`);
+  }
+  const n = typeof raw === "number" ? raw : Number(String(raw).trim());
+  if (!Number.isInteger(n) || n < 1 || n > 65535) {
+    throw new Error(`Invalid port "${raw}". Expected an integer between 1 and 65535.`);
+  }
+  return n;
+}
+
+const VALID_PERMISSION_MODES = new Set<PermissionMode>(["review", "auto", "turbo", "full"]);
+
+export function parsePermissionMode(raw: unknown, fallback: PermissionMode = "auto"): PermissionMode {
+  if (raw === undefined || raw === null || raw === "") return fallback;
+  if (typeof raw === "string") {
+    const normalized = raw.trim().toLowerCase() as PermissionMode;
+    if (VALID_PERMISSION_MODES.has(normalized)) return normalized;
+  }
+  throw new Error(`Invalid mode "${raw}". Use review, auto, turbo, or full.`);
+}
+
 export function parseBoolValue(val: string | boolean | undefined): boolean | undefined {
   if (typeof val === "boolean") return val;
   if (typeof val !== "string") return undefined;

@@ -1,5 +1,6 @@
 {
   "name": "local-dev-mcp",
+  "version": "2.3.0",
   "module": "src/index.ts",
   "type": "module",
   "private": true,

@@ -57,3 +57,6 @@ options:
   activityLog: true
   clipboard: true
   disabledTools: []
+
+# Environment-only option:
+# MCP_TRASH_DIR=~/.local-dev-mcp/trash  (or set to "off" / "0" for direct unlink in delete_file)

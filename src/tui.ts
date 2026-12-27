@@ -8,6 +8,8 @@ import {
   loadSavedConfig,
   loadYamlConfig,
   parseCliArgs,
+  parsePermissionMode,
+  parsePort,
   parseWorkspaces,
   resolveConfigPath,
   resolveOptimizationConfig,
@@ -47,7 +49,7 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
   const headless = Boolean(flags.yes || process.env.MCP_HEADLESS === "1");
   const useConfigFlag = Boolean(flags["use-config"]);
   let browserPrompts = Boolean(flags.browserPrompts || process.env.MCP_BROWSER_PROMPTS === "1");
-  let port = Number(flags.port ?? process.env.PORT ?? saved.port ?? 3456);
+  let port = parsePort(flags.port ?? process.env.PORT ?? saved.port, 3456);
   const tunnelProvider = parseTunnelProvider(flags.tunnel ?? process.env.MCP_TUNNEL ?? saved.tunnel);
 
   store.load();
@@ -79,11 +81,7 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
         process.cwd()
     );
     const workspaces = parseWorkspaces(rawWorkspaces);
-    const mode = String(flags.mode ?? process.env.MCP_MODE ?? saved.mode ?? "auto") as PermissionMode;
-    if (!["review", "auto", "turbo", "full"].includes(mode)) {
-      console.error(`Invalid mode "${mode}". Use review, auto, turbo, or full.`);
-      process.exit(1);
-    }
+    const mode = parsePermissionMode(flags.mode ?? process.env.MCP_MODE ?? saved.mode, "auto");
     if (mode === "full" && !flags.unsafe && process.env.MCP_UNSAFE !== "1") {
       console.error("Refusing to boot in 'full' mode without --unsafe or MCP_UNSAFE=1.");
       process.exit(1);
@@ -172,7 +170,7 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
             process.cwd()
         );
         const ws = parseWorkspaces(rawWs);
-        const activeMode = String(flags.mode ?? process.env.MCP_MODE ?? saved.mode ?? "auto") as PermissionMode;
+        const activeMode = parsePermissionMode(flags.mode ?? process.env.MCP_MODE ?? saved.mode, "auto");
         const defaultPresets = saved.presets?.join(",") ?? "git-read,pkg-run,linters";
         const activePresets = new Set(
           String(process.env.MCP_PRESETS ?? defaultPresets)
@@ -500,7 +498,7 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
 
     const disabledChoices = abortIfCancelled(
       await p.autocompleteMultiselect<string>({
-        message: "Disable any tools? (Leave empty to keep all 13 enabled)",
+        message: `Disable any tools? (Leave empty to keep all ${ALL_TOOL_NAMES.length} enabled)`,
         placeholder: "Type to filter tools...",
         maxItems: 10,
         initialValues: [...opt.disabledTools],
@@ -638,6 +636,14 @@ export function attachRuntimeHotkeys(cfg: RuntimeConfig, store?: AuthStore): Hot
     console.log(process.stdout.isTTY ? `\x1b[2m${text}\x1b[0m` : text);
   };
 
+  const formatOverrideNote = (): string => {
+    if (!cfg.workspaceOverrides) return "";
+    const modeOverrides = Object.entries(cfg.workspaceOverrides)
+      .filter(([, ov]) => ov.mode !== undefined)
+      .map(([name, ov]) => `${name}=${ov.mode}`);
+    return modeOverrides.length > 0 ? ` · workspace overrides still apply: ${modeOverrides.join(", ")}` : "";
+  };
+
   const onData = (chunk: Buffer) => {
     if (prompting) return;
     const key = chunk.toString("utf8");
@@ -654,13 +660,13 @@ export function attachRuntimeHotkeys(cfg: RuntimeConfig, store?: AuthStore): Hot
     if (key === "m" || key === "M") {
       cfg.mode = cyclePermissionMode(cfg.mode);
       prevSafeMode = cfg.mode;
-      logHotkey(`[mode: ${cfg.mode.toUpperCase()}]`);
+      logHotkey(`[mode: ${cfg.mode.toUpperCase()}${formatOverrideNote()}]`);
       return;
     }
     if (key === "f" || key === "F") {
       if (cfg.mode === "full") {
         cfg.mode = prevSafeMode;
-        logHotkey(`[mode: ${cfg.mode.toUpperCase()} (full access disabled)]`);
+        logHotkey(`[mode: ${cfg.mode.toUpperCase()} (full access disabled)${formatOverrideNote()}]`);
         return;
       }
       prompting = true;
@@ -674,7 +680,8 @@ export function attachRuntimeHotkeys(cfg: RuntimeConfig, store?: AuthStore): Hot
           if (!p.isCancel(confirmed) && confirmed) {
             prevSafeMode = cfg.mode;
             cfg.mode = "full";
-            p.log.warn("Mode switched to FULL (unrestricted access). Press 'f' or 'm' to exit.");
+            const note = formatOverrideNote();
+            p.log.warn(`Mode switched to FULL (unrestricted access). Press 'f' or 'm' to exit.${note}`);
           } else {
             logHotkey(`[stayed in ${cfg.mode.toUpperCase()} mode]`);
           }
