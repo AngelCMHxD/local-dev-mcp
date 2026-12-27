@@ -1,11 +1,11 @@
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 
 export interface ClipboardCommand {
   cmd: string;
   args: string[];
 }
 
-export type ClipboardRunner = (cmd: string, args: string[], text: string) => boolean;
+export type ClipboardRunner = (cmd: string, args: string[], text: string) => Promise<boolean> | boolean;
 
 export function getClipboardCommands(
   platform: NodeJS.Platform = process.platform,
@@ -35,34 +35,71 @@ export function getClipboardCommands(
   return [];
 }
 
-function defaultClipboardRunner(cmd: string, args: string[], text: string): boolean {
-  try {
-    const res = spawnSync(cmd, args, {
-      input: text,
-      stdio: ["pipe", "ignore", "ignore"],
-      timeout: 2_000,
-      windowsHide: true,
-    });
-    return !res.error && res.status === 0;
-  } catch {
-    return false;
-  }
+function defaultClipboardRunner(cmd: string, args: string[], text: string, timeoutMs = 2_000): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(ok);
+    };
+
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(cmd, args, {
+        stdio: ["pipe", "ignore", "ignore"],
+        windowsHide: true,
+      });
+    } catch {
+      resolve(false);
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {
+        // ignore
+      }
+      finish(false);
+    }, timeoutMs);
+    timer.unref();
+
+    child.once("error", () => finish(false));
+    child.once("close", (code) => finish(code === 0));
+
+    if (child.stdin) {
+      child.stdin.on("error", () => {
+        // Ignore EPIPE when the command does not exist or exits early
+      });
+      child.stdin.end(text);
+    } else {
+      finish(false);
+    }
+
+    child.unref();
+  });
 }
 
-export function copyToClipboard(
+export async function copyToClipboard(
   text: string,
   opts?: {
     platform?: NodeJS.Platform;
     env?: NodeJS.ProcessEnv;
     runner?: ClipboardRunner;
   }
-): boolean {
+): Promise<boolean> {
   if (!text) return false;
   const commands = getClipboardCommands(opts?.platform, opts?.env);
   if (commands.length === 0) return false;
   const run = opts?.runner ?? defaultClipboardRunner;
   for (const { cmd, args } of commands) {
-    if (run(cmd, args, text)) return true;
+    try {
+      if (await run(cmd, args, text)) return true;
+    } catch {
+      // Try next fallback
+    }
   }
   return false;
 }
@@ -74,24 +111,32 @@ export function copyToClipboard(
  */
 export class SmartClipboard {
   private lastAutoCopiedCode: string | null = null;
+  private inFlightCode: string | null = null;
 
   constructor(
     private readonly enabled: boolean,
-    private readonly writer: (text: string) => boolean = (t) => copyToClipboard(t)
+    private readonly writer: (text: string) => Promise<boolean> | boolean = (t) => copyToClipboard(t)
   ) {}
 
-  copy(text: string): boolean {
+  async copy(text: string): Promise<boolean> {
     if (!this.enabled) return false;
-    return this.writer(text);
+    return Boolean(await this.writer(text));
   }
 
-  copyPairingCodeOnce(code: string): boolean {
+  async copyPairingCodeOnce(code: string): Promise<boolean> {
     if (!this.enabled || !code) return false;
-    if (this.lastAutoCopiedCode === code) return false;
-    const ok = this.writer(code);
-    if (ok) {
-      this.lastAutoCopiedCode = code;
+    if (this.lastAutoCopiedCode === code || this.inFlightCode === code) return false;
+    this.inFlightCode = code;
+    try {
+      const ok = Boolean(await this.writer(code));
+      if (ok) {
+        this.lastAutoCopiedCode = code;
+      }
+      return ok;
+    } finally {
+      if (this.inFlightCode === code) {
+        this.inFlightCode = null;
+      }
     }
-    return ok;
   }
 }

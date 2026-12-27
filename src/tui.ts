@@ -687,14 +687,16 @@ export function attachRuntimeHotkeys(cfg: RuntimeConfig, store?: AuthStore): Hot
     }
     if (key === "c" || key === "C") {
       const endpointUrl = `${cfg.publicUrl}/mcp`;
-      const copied = copyToClipboard(endpointUrl);
-      logHotkey(copied ? `[clipboard: copied ${endpointUrl}]` : `[clipboard unavailable · ${endpointUrl}]`);
+      void copyToClipboard(endpointUrl).then((copied) => {
+        logHotkey(copied ? `[clipboard: copied ${endpointUrl}]` : `[clipboard unavailable · ${endpointUrl}]`);
+      });
       return;
     }
     if ((key === "p" || key === "P") && store) {
       const code = store.mintPairingCode();
-      const copied = cfg.clipboard && copyToClipboard(code);
-      console.log(`\nOne-time OAuth Pairing Code${copied ? " (copied to clipboard)" : ""}:\n  ${code}\n`);
+      void (cfg.clipboard ? copyToClipboard(code) : Promise.resolve(false)).then((copied) => {
+        console.log(`\nOne-time OAuth Pairing Code${copied ? " (copied to clipboard)" : ""}:\n  ${code}\n`);
+      });
       return;
     }
     if ((key === "r" || key === "R") && store) {

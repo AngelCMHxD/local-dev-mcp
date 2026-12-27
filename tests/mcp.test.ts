@@ -1850,12 +1850,12 @@ describe("smart clipboard", () => {
     ]);
   });
 
-  test("copyToClipboard tries fallbacks and fails safely when unavailable", () => {
+  test("copyToClipboard tries fallbacks and fails safely when unavailable", async () => {
     const tried: string[] = [];
-    const ok = copyToClipboard("https://example.test/mcp", {
+    const ok = await copyToClipboard("https://example.test/mcp", {
       platform: "linux",
       env: { DISPLAY: ":0" },
-      runner(cmd) {
+      async runner(cmd) {
         tried.push(cmd);
         return cmd === "xsel";
       },
@@ -1863,26 +1863,32 @@ describe("smart clipboard", () => {
     expect(ok).toBe(true);
     expect(tried).toEqual(["xclip", "xsel"]);
 
-    expect(copyToClipboard("", { platform: "win32", runner: () => true })).toBe(false);
-    expect(copyToClipboard("abc", { platform: "linux", env: {}, runner: () => true })).toBe(false);
+    expect(await copyToClipboard("", { platform: "win32", runner: () => true })).toBe(false);
+    expect(await copyToClipboard("abc", { platform: "linux", env: {}, runner: () => true })).toBe(false);
   });
 
-  test("SmartClipboard copies each pairing code at most once on /authorize", () => {
+  test("SmartClipboard copies each pairing code at most once on /authorize (including concurrent calls)", async () => {
     const writes: string[] = [];
-    const sc = new SmartClipboard(true, (t) => {
+    const sc = new SmartClipboard(true, async (t) => {
+      await new Promise((r) => setTimeout(r, 10));
       writes.push(t);
       return true;
     });
 
-    expect(sc.copy("https://mcp.test/mcp")).toBe(true);
-    expect(sc.copyPairingCodeOnce("code-1")).toBe(true);
-    expect(sc.copyPairingCodeOnce("code-1")).toBe(false);
-    expect(sc.copyPairingCodeOnce("code-2")).toBe(true);
+    expect(await sc.copy("https://mcp.test/mcp")).toBe(true);
+    const [first, concurrent] = await Promise.all([
+      sc.copyPairingCodeOnce("code-1"),
+      sc.copyPairingCodeOnce("code-1"),
+    ]);
+    expect(first).toBe(true);
+    expect(concurrent).toBe(false);
+    expect(await sc.copyPairingCodeOnce("code-1")).toBe(false);
+    expect(await sc.copyPairingCodeOnce("code-2")).toBe(true);
     expect(writes).toEqual(["https://mcp.test/mcp", "code-1", "code-2"]);
 
     const disabled = new SmartClipboard(false, () => true);
-    expect(disabled.copy("x")).toBe(false);
-    expect(disabled.copyPairingCodeOnce("code-3")).toBe(false);
+    expect(await disabled.copy("x")).toBe(false);
+    expect(await disabled.copyPairingCodeOnce("code-3")).toBe(false);
   });
 
   test("parses --no-clipboard, MCP_CLIPBOARD, and YAML options.clipboard", () => {

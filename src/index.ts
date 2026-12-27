@@ -71,11 +71,13 @@ async function main() {
   const smartClipboard = new SmartClipboard(!cfg.headless && cfg.clipboard);
   registerOAuthRoutes(app, cfg.publicUrl, store, {
     onAuthorizePage({ pairingCode, clientName, hostname }) {
-      if (smartClipboard.copyPairingCodeOnce(pairingCode)) {
-        const who = clientName ? `${clientName} (${hostname})` : hostname;
-        const msg = `[clipboard] Copied pairing code for ${who}`;
-        console.log(process.stdout.isTTY ? `\x1b[2m${msg}\x1b[0m` : msg);
-      }
+      void smartClipboard.copyPairingCodeOnce(pairingCode).then((copied) => {
+        if (copied) {
+          const who = clientName ? `${clientName} (${hostname})` : hostname;
+          const msg = `[clipboard] Copied pairing code for ${who}`;
+          console.log(process.stdout.isTTY ? `\x1b[2m${msg}\x1b[0m` : msg);
+        }
+      });
     },
   });
   const requireBearerAuth = createBearerAuthMiddleware(cfg.publicUrl, store);
@@ -110,49 +112,51 @@ async function main() {
   });
 
   httpServer = app.listen(cfg.port, "127.0.0.1", () => {
-    const wsList = [...cfg.workspaces.entries()]
-      .map(([k, v]) => `  ${k}${k === cfg.defaultWorkspace ? " (default)" : ""}: ${v}`)
-      .join("\n");
+    void (async () => {
+      const wsList = [...cfg.workspaces.entries()]
+        .map(([k, v]) => `  ${k}${k === cfg.defaultWorkspace ? " (default)" : ""}: ${v}`)
+        .join("\n");
 
-    const optParts = [
-      `readCap=${cfg.maxReadLines === 0 ? "off" : `${cfg.maxReadLines}L`}`,
-      `maxOut=${cfg.maxOutputChars}`,
-      `gitignore=${cfg.respectGitignore ? "on" : "off"}`,
-      `compact=${cfg.compactOutput ? "on" : "off"}`,
-      `ansiStrip=${cfg.stripAnsi ? "on" : "off"}`,
-      `activityLog=${cfg.activityLog ? "on" : "off"}`,
-      `verbose=${cfg.verboseLog ? "on" : "off"}`,
-      `clipboard=${cfg.clipboard ? "on" : "off"}`,
-    ];
-    if (cfg.disabledTools.size > 0) {
-      optParts.push(`disabled=[${[...cfg.disabledTools].join(",")}]`);
-    }
+      const optParts = [
+        `readCap=${cfg.maxReadLines === 0 ? "off" : `${cfg.maxReadLines}L`}`,
+        `maxOut=${cfg.maxOutputChars}`,
+        `gitignore=${cfg.respectGitignore ? "on" : "off"}`,
+        `compact=${cfg.compactOutput ? "on" : "off"}`,
+        `ansiStrip=${cfg.stripAnsi ? "on" : "off"}`,
+        `activityLog=${cfg.activityLog ? "on" : "off"}`,
+        `verbose=${cfg.verboseLog ? "on" : "off"}`,
+        `clipboard=${cfg.clipboard ? "on" : "off"}`,
+      ];
+      if (cfg.disabledTools.size > 0) {
+        optParts.push(`disabled=[${[...cfg.disabledTools].join(",")}]`);
+      }
 
-    const endpointUrl = `${cfg.publicUrl}/mcp`;
-    const shouldAutoCopyUrl = Boolean(store.bootPairingCode || cfg.tunnel?.provider === "cloudflared");
-    const copiedUrl = shouldAutoCopyUrl && smartClipboard.copy(endpointUrl);
+      const endpointUrl = `${cfg.publicUrl}/mcp`;
+      const shouldAutoCopyUrl = Boolean(store.bootPairingCode || cfg.tunnel?.provider === "cloudflared");
+      const copiedUrl = shouldAutoCopyUrl && (await smartClipboard.copy(endpointUrl));
 
-    const lines = [
-      `Endpoint:   http://127.0.0.1:${cfg.port}/mcp`,
-      `Public URL: ${endpointUrl}${cfg.tunnel ? ` (${cfg.tunnel.provider})` : ""}${copiedUrl ? " [copied to clipboard]" : ""}`,
-      `Mode:       ${cfg.mode.toUpperCase()}`,
-      `Sessions:   ${store.sessions.size} active`,
-      `Options:    ${optParts.join(", ")}`,
-      `Workspaces:\n${wsList}`,
-    ];
-    if (store.bootPairingCode) lines.push(`\nOne-time OAuth Pairing Code:\n  ${store.bootPairingCode}`);
-    if (cfg.mode === "full") lines.push(`\n⚠ WARNING: FULL UNRESTRICTED ACCESS ENABLED`);
+      const lines = [
+        `Endpoint:   http://127.0.0.1:${cfg.port}/mcp`,
+        `Public URL: ${endpointUrl}${cfg.tunnel ? ` (${cfg.tunnel.provider})` : ""}${copiedUrl ? " [copied to clipboard]" : ""}`,
+        `Mode:       ${cfg.mode.toUpperCase()}`,
+        `Sessions:   ${store.sessions.size} active`,
+        `Options:    ${optParts.join(", ")}`,
+        `Workspaces:\n${wsList}`,
+      ];
+      if (store.bootPairingCode) lines.push(`\nOne-time OAuth Pairing Code:\n  ${store.bootPairingCode}`);
+      if (cfg.mode === "full") lines.push(`\n⚠ WARNING: FULL UNRESTRICTED ACCESS ENABLED`);
 
-    if (cfg.headless) {
-      console.log(lines.join("\n"));
-      keepAliveTimer = setInterval(() => {}, 60_000);
-    } else {
-      p.note(lines.join("\n"), "Server Running");
-      const hint = process.stdin.isTTY
-        ? " (press '?' for hotkeys, Ctrl+C to stop)."
-        : " (Ctrl+C to stop).";
-      p.outro(`Ready for connections${hint}`);
-    }
+      if (cfg.headless) {
+        console.log(lines.join("\n"));
+        keepAliveTimer = setInterval(() => {}, 60_000);
+      } else {
+        p.note(lines.join("\n"), "Server Running");
+        const hint = process.stdin.isTTY
+          ? " (press '?' for hotkeys, Ctrl+C to stop)."
+          : " (Ctrl+C to stop).";
+        p.outro(`Ready for connections${hint}`);
+      }
+    })();
   });
 
   httpServer.on("error", (err: NodeJS.ErrnoException) => {
