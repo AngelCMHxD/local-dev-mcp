@@ -36,11 +36,16 @@ export function isInsideRoot(targetRealPath: string, root: string): boolean {
 }
 
 const SAFE_ENV_FILES = new Set([".env.example", ".env.sample", ".env.template"]);
+const SENSITIVE_MCP_STATE_FILES = new Set([".mcp-tokens.json", ".mcp-config.json"]);
 
 export function isSensitiveEnvFile(filePath: string): boolean {
   const base = path.basename(filePath).toLowerCase();
   if (SAFE_ENV_FILES.has(base)) return false;
   return base === ".env" || base.startsWith(".env.");
+}
+
+export function isSensitiveMcpStateFile(filePath: string): boolean {
+  return SENSITIVE_MCP_STATE_FILES.has(path.basename(filePath).toLowerCase());
 }
 
 export async function resolveExistingPath(
@@ -60,12 +65,18 @@ export async function resolveExistingPath(
   if (isSensitiveEnvFile(candidate)) {
     throw new Error("Access denied: reading .env files is blocked.");
   }
+  if (isSensitiveMcpStateFile(candidate)) {
+    throw new Error("Access denied: reading internal MCP state files is blocked.");
+  }
   const real = await fs.realpath(candidate);
   if (!isInsideRoot(real, root)) {
     throw new Error("Access denied: symlink escapes workspace root.");
   }
   if (isSensitiveEnvFile(real)) {
     throw new Error("Access denied: reading .env files is blocked.");
+  }
+  if (isSensitiveMcpStateFile(real)) {
+    throw new Error("Access denied: reading internal MCP state files is blocked.");
   }
   return real;
 }
@@ -91,6 +102,9 @@ export async function resolveWritablePath(
   const base = path.basename(candidate).toLowerCase();
   if (base === ".env" || base.startsWith(".env.")) {
     throw new Error("Access denied: writing .env files is blocked.");
+  }
+  if (isSensitiveMcpStateFile(candidate)) {
+    throw new Error("Access denied: writing internal MCP state files is blocked.");
   }
 
   try {
