@@ -1,8 +1,10 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import {
   BINARY_EXTENSIONS,
   IGNORED_SEARCH_FILES,
+  UNITY_ROOT_IGNORED_DIRS,
   type PermissionMode,
 } from "./types.ts";
 
@@ -474,6 +476,111 @@ export function isBinaryBuffer(buf: Buffer): boolean {
     if (buf[i] === 0) return true;
   }
   return false;
+}
+
+/**
+ * Detects engine-specific top-level cache folders that should only be auto-ignored
+ * when the workspace root matches that engine's project layout (e.g. Unity projects
+ * with both `Assets/` and `ProjectSettings/` at root), avoiding false positives on
+ * generic repositories that happen to have a `library/` or `logs/` source folder.
+ */
+export async function detectProjectRootIgnoredDirs(rootDir: string): Promise<Set<string>> {
+  try {
+    const [assetsStat, settingsStat] = await Promise.all([
+      fs.stat(path.join(rootDir, "Assets")),
+      fs.stat(path.join(rootDir, "ProjectSettings")),
+    ]);
+    if (assetsStat.isDirectory() && settingsStat.isDirectory()) {
+      return UNITY_ROOT_IGNORED_DIRS;
+    }
+  } catch {
+    // Not a Unity project root
+  }
+  return new Set();
+}
+
+export interface LargeFileSliceResult {
+  lines: string[];
+  totalLines: number;
+  actualEnd: number;
+}
+
+/**
+ * Streams a UTF-8 file in 64 KB chunks to extract lines [startLine..maxEndLine]
+ * without allocating a full-file line array, rejecting binary files on the first chunk.
+ */
+export async function readLargeFileLineSlice(
+  targetPath: string,
+  fileSize: number,
+  startLine: number,
+  maxEndLine: number
+): Promise<LargeFileSliceResult> {
+  const handle = await fs.open(targetPath, "r");
+  try {
+    const buf = Buffer.allocUnsafe(64 * 1024);
+    const decoder = new StringDecoder("utf8");
+    const collected: string[] = [];
+    let firstChunk = true;
+    let carry = "";
+    let currentLine = 1;
+    let actualEnd = 0;
+    let doneCollecting = false;
+    let remainingNewlines = 0;
+
+    while (true) {
+      const { bytesRead } = await handle.read(buf, 0, buf.length, null);
+      if (bytesRead === 0) break;
+
+      if (firstChunk) {
+        firstChunk = false;
+        if (isBinaryBuffer(buf.subarray(0, bytesRead))) {
+          throw new Error(`Refusing to read binary file (${fileSize} bytes).`);
+        }
+      }
+
+      if (doneCollecting) {
+        for (let i = 0; i < bytesRead; i++) {
+          if (buf[i] === 0x0a) remainingNewlines++;
+        }
+        continue;
+      }
+
+      carry += decoder.write(buf.subarray(0, bytesRead));
+      let nlIdx = carry.indexOf("\n");
+      while (nlIdx !== -1) {
+        const lineText = nlIdx > 0 && carry[nlIdx - 1] === "\r" ? carry.slice(0, nlIdx - 1) : carry.slice(0, nlIdx);
+        if (currentLine >= startLine && currentLine <= maxEndLine) {
+          collected.push(`${currentLine}: ${lineText}`);
+          actualEnd = currentLine;
+        }
+        currentLine++;
+        carry = carry.slice(nlIdx + 1);
+        if (currentLine > maxEndLine) {
+          doneCollecting = true;
+          for (let i = 0; i < carry.length; i++) {
+            if (carry.charCodeAt(i) === 10) remainingNewlines++;
+          }
+          carry = "";
+          break;
+        }
+        nlIdx = carry.indexOf("\n");
+      }
+    }
+
+    if (!doneCollecting) {
+      carry += decoder.end();
+      const lineText = carry.endsWith("\r") ? carry.slice(0, -1) : carry;
+      if (currentLine >= startLine && currentLine <= maxEndLine) {
+        collected.push(`${currentLine}: ${lineText}`);
+        actualEnd = currentLine;
+      }
+      return { lines: collected, totalLines: currentLine, actualEnd };
+    }
+
+    return { lines: collected, totalLines: currentLine + remainingNewlines, actualEnd };
+  } finally {
+    await handle.close();
+  }
 }
 
 const MAX_BRACE_EXPANSIONS = 64;

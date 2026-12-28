@@ -1,0 +1,9 @@
+name: blender
+label: Blender
+description: blender --background/-b headless scripting & renders, --version
+commands:
+  - blender --version
+  - blender --background
+  - blender -b
+  - blender --factory-startup --background
+  - blender --factory-startup -b

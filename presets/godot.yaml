@@ -1,0 +1,15 @@
+name: godot
+label: Godot Engine
+description: godot/godot4 --headless/--check-only/--version, gdlint, gdformat, gdparse
+commands:
+  - godot --version
+  - godot --headless
+  - godot --check-only
+  - godot --doctool
+  - godot4 --version
+  - godot4 --headless
+  - godot4 --check-only
+  - godot4 --doctool
+  - gdlint
+  - gdformat
+  - gdparse

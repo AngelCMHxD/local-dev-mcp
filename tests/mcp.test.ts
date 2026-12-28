@@ -47,9 +47,12 @@ import {
   collapseTemplatedLines,
   compileIncludeFilter,
   compressCommandOutput,
+  detectProjectRootIgnoredDirs,
   expandIncludePatterns,
   formatBatchReadOutput,
   GitignoreMatcher,
+  isBinaryExtension,
+  readLargeFileLineSlice,
   truncateText,
 } from "../src/optimize.ts";
 import { createMcpServer, formatBatchReadDetail } from "../src/tools.ts";
@@ -363,6 +366,14 @@ describe("command presets", () => {
     expect(py?.commands).toContain("pytest");
     const rs = builtIns.find((p) => p.name === "rust");
     expect(rs?.commands).toContain("cargo test");
+    const godot = builtIns.find((p) => p.name === "godot");
+    expect(godot?.commands).toContain("godot --headless");
+    expect(godot?.commands).toContain("gdlint");
+    const blender = builtIns.find((p) => p.name === "blender");
+    expect(blender?.commands).toContain("blender --background");
+    expect(isCommandInPresets(new Set<CommandPreset>(["godot"]), "godot", ["--headless", "--check-only"])).toBe(true);
+    expect(isCommandInPresets(new Set<CommandPreset>(["blender"]), "blender", ["-b", "scene.blend", "-P", "render.py"])).toBe(true);
+    expect(isCommandInPresets(new Set<CommandPreset>(["blender"]), "blender", ["--python-expr", "import os"])).toBe(false);
   });
 });
 
@@ -2666,5 +2677,186 @@ describe("hardening follow-ups (TUI validation, prompt lock, /token rate limit, 
     expect(env.XDG_STATE_HOME).toBe("/home/dev/.local/state");
     expect(env.DBUS_SESSION_BUS_ADDRESS).toBe("unix:path=/run/user/1000/bus");
     expect(env.OPENAI_API_KEY).toBeUndefined();
+  });
+});
+
+describe("game-dev/3D support & large text file streaming slices", () => {
+  test("read_file streams slices for large text files (>256 KB) and rejects large binaries early", async () => {
+    const tmpDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "mcp-large-read-")));
+    try {
+      // Build a ~320 KB Godot-like text scene file (~4,000 lines)
+      const sceneLines = Array.from(
+        { length: 4000 },
+        (_, i) => `[node name="Prop_${String(i + 1).padStart(4, "0")}" type="Node3D" parent="."] # padding_payload_text_here`
+      );
+      const largeScenePath = path.join(tmpDir, "level.tscn");
+      await fs.writeFile(largeScenePath, sceneLines.join("\n"));
+      const stat = await fs.stat(largeScenePath);
+      expect(stat.size).toBeGreaterThan(256 * 1024);
+
+      // Large binary file (>256 KB) with NUL bytes
+      const binBuf = Buffer.alloc(300 * 1024, 0x41);
+      binBuf[16] = 0x00;
+      await fs.writeFile(path.join(tmpDir, "scene.blend"), binBuf);
+
+      const cfg: RuntimeConfig = {
+        port: 3456,
+        publicUrl: "https://example.com",
+        workspaces: new Map([["game", tmpDir]]),
+        defaultWorkspace: "game",
+        mode: "turbo",
+        presets: new Set(),
+        browserPrompts: false,
+        headless: true,
+        maxOutputChars: 24_000,
+        maxReadLines: 25,
+        respectGitignore: true,
+        stripAnsi: true,
+        compactOutput: true,
+        activityLog: false,
+        verboseLog: false,
+        clipboard: false,
+        disabledTools: new Set(),
+      };
+      const client = await createTestClient(cfg);
+      try {
+        // Default read caps cleanly at maxReadLines and provides continuation hint
+        const firstSlice = await client.callTool("read_file", { filePath: "level.tscn" });
+        expect(firstSlice.isError).toBeUndefined();
+        const firstText = firstSlice.content[0].text as string;
+        expect(firstText).toContain("lines 1-25 of 4000");
+        expect(firstText).toContain("large file (");
+        expect(firstText).toContain("pass startLine=26 to continue");
+        expect(firstText).toContain("1: [node name=\"Prop_0001\"");
+        expect(firstText).toContain("25: [node name=\"Prop_0025\"");
+        expect(firstText).not.toContain("26: [node name=\"Prop_0026\"");
+
+        // Explicit deep slice near the end of the file
+        const deepSlice = await client.callTool("read_file", {
+          filePath: "level.tscn",
+          startLine: 3995,
+          endLine: 4000,
+        });
+        expect(deepSlice.isError).toBeUndefined();
+        const deepText = deepSlice.content[0].text as string;
+        expect(deepText).toContain("lines 3995-4000 of 4000]");
+        expect(deepText).toContain("3995: [node name=\"Prop_3995\"");
+        expect(deepText).toContain("4000: [node name=\"Prop_4000\"");
+
+        // Past-EOF startLine returns clean info instead of throwing
+        const pastEof = await client.callTool("read_file", {
+          filePath: "level.tscn",
+          startLine: 9999,
+          endLine: 10010,
+        });
+        expect(pastEof.isError).toBeUndefined();
+        expect(pastEof.content[0].text).toContain("startLine 9999 is past EOF (4000 lines)");
+
+        // Large binary file is rejected cleanly on the first chunk
+        const binRes = await client.callTool("read_file", { filePath: "scene.blend" });
+        expect(binRes.isError).toBe(true);
+        expect(binRes.content[0].text).toContain("Refusing to read binary file");
+
+        // search_files can also match inside text files >256 KB up to 1 MB
+        const searchRes = await client.callTool("search_files", {
+          pattern: "Prop_3999",
+          include: "*.tscn",
+        });
+        expect(searchRes.content[0].text).toContain("level.tscn:");
+        expect(searchRes.content[0].text).toContain("3999:");
+
+        // Direct unit check on readLargeFileLineSlice trailing-newline parity
+        const crlfPath = path.join(tmpDir, "crlf-big.txt");
+        await fs.writeFile(crlfPath, "alpha\r\nbeta\r\ngamma\r\n");
+        const direct = await readLargeFileLineSlice(crlfPath, 20, 2, 2);
+        expect(direct).toEqual({ lines: ["2: beta"], totalLines: 4, actualEnd: 2 });
+      } finally {
+        await client.close();
+      }
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("ignores .godot/.git-worktree and scopes Unity root ignores only to Unity projects", async () => {
+    const tmpRoot = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "mcp-engine-dirs-")));
+    const unityDir = path.join(tmpRoot, "unity-proj");
+    const genericDir = path.join(tmpRoot, "generic-proj");
+    try {
+      // Unity project layout: Assets/ + ProjectSettings/ + Library/ + .godot/ + .git file (worktree)
+      await fs.mkdir(path.join(unityDir, "Assets", "Scripts"), { recursive: true });
+      await fs.mkdir(path.join(unityDir, "ProjectSettings"), { recursive: true });
+      await fs.mkdir(path.join(unityDir, "Library", "PackageCache"), { recursive: true });
+      await fs.mkdir(path.join(unityDir, ".godot", "imported"), { recursive: true });
+      await fs.writeFile(path.join(unityDir, ".git"), "gitdir: ../main/.git/worktrees/unity\n");
+      await fs.writeFile(path.join(unityDir, "Assets", "Scripts", "Player.cs"), "public class ENGINE_TOKEN {}\n");
+      await fs.writeFile(path.join(unityDir, "Library", "PackageCache", "Cached.cs"), "public class ENGINE_TOKEN {}\n");
+      await fs.writeFile(path.join(unityDir, ".godot", "imported", "mesh.txt"), "ENGINE_TOKEN\n");
+
+      // Generic project with a legitimate top-level Library/ source directory (no Assets/ProjectSettings)
+      await fs.mkdir(path.join(genericDir, "Library"), { recursive: true });
+      await fs.writeFile(path.join(genericDir, "Library", "Core.ts"), "export const ENGINE_TOKEN = 1;\n");
+
+      expect((await detectProjectRootIgnoredDirs(unityDir)).has("Library")).toBe(true);
+      expect((await detectProjectRootIgnoredDirs(genericDir)).size).toBe(0);
+
+      const cfg: RuntimeConfig = {
+        port: 3456,
+        publicUrl: "https://example.com",
+        workspaces: new Map([
+          ["unity", unityDir],
+          ["generic", genericDir],
+        ]),
+        defaultWorkspace: "unity",
+        mode: "turbo",
+        presets: new Set(),
+        browserPrompts: false,
+        headless: true,
+        maxOutputChars: 24_000,
+        maxReadLines: 400,
+        respectGitignore: true,
+        stripAnsi: true,
+        compactOutput: true,
+        activityLog: false,
+        verboseLog: false,
+        clipboard: false,
+        disabledTools: new Set(),
+      };
+
+      const client = await createTestClient(cfg);
+      try {
+        const unityTree = (await client.callTool("list_files", { workspace: "unity", depth: 3 })).content[0].text as string;
+        expect(unityTree).toContain("Assets/");
+        expect(unityTree).toContain("Player.cs");
+        expect(unityTree).not.toContain("Library/");
+        expect(unityTree).not.toContain(".godot/");
+        expect(unityTree).not.toContain(".git");
+
+        const unitySearch = (await client.callTool("search_files", { workspace: "unity", pattern: "ENGINE_TOKEN" })).content[0].text as string;
+        expect(unitySearch).toContain("Assets/Scripts/Player.cs");
+        expect(unitySearch).not.toContain("Library/");
+        expect(unitySearch).not.toContain(".godot/");
+
+        const genericTree = (await client.callTool("list_files", { workspace: "generic", depth: 2 })).content[0].text as string;
+        expect(genericTree).toContain("Library/");
+        expect(genericTree).toContain("Core.ts");
+
+        const genericSearch = (await client.callTool("search_files", { workspace: "generic", pattern: "ENGINE_TOKEN" })).content[0].text as string;
+        expect(genericSearch).toContain("Library/Core.ts");
+      } finally {
+        await client.close();
+      }
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("classifies 3D/game binary extensions while keeping text scene/script formats searchable", () => {
+    for (const bin of ["model.blend", "scene.blend1", "hero.fbx", "prop.glb", "sky.exr", "tex.dds", "pack.pck", "pkg.unitypackage"]) {
+      expect(isBinaryExtension(bin)).toBe(true);
+    }
+    for (const txt of ["level.tscn", "mat.tres", "player.gd", "main.unity", "enemy.prefab", "mesh.obj", "scene.gltf", "stage.usda"]) {
+      expect(isBinaryExtension(txt)).toBe(false);
+    }
   });
 });
