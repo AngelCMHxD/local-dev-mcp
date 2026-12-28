@@ -24,22 +24,27 @@ import {
   cleanCommandOutput,
   compileIncludeFilter,
   compressCommandOutput,
+  detectProjectRootIgnoredDirs,
   formatBatchReadOutput,
   GitignoreMatcher,
   isBinaryBuffer,
   isBinaryExtension,
   isNoisySearchFile,
+  readLargeFileLineSlice,
   truncateText,
 } from "./optimize.ts";
 import { searchWithRipgrep, type FileHits } from "./ripgrep.ts";
 import { ProcessManager } from "./processes.ts";
 import {
   CMD_TIMEOUT_MS,
+  DEFAULT_MAX_READ_LINES,
   IGNORED_DIRS,
   MAX_CMD_BUFFER_BYTES,
   MAX_CMD_TIMEOUT_MS,
   MAX_FILE_BYTES,
   MAX_IMAGE_BYTES,
+  MAX_READ_FILE_BYTES,
+  MAX_SEARCH_FILE_BYTES,
   type ApprovalFn,
   type ExecError,
   type RuntimeConfig,
@@ -238,8 +243,35 @@ async function readSingleFileSlice(
   const target = await resolveExistingPath(cfg, workspace, filePath);
   const stat = await fs.stat(target);
   if (!stat.isFile()) throw new Error("Target is not a regular file.");
+  if (stat.size > MAX_READ_FILE_BYTES) {
+    throw new Error(`File exceeds ${MAX_READ_FILE_BYTES} byte read limit (${stat.size} bytes).`);
+  }
+
+  // Stream large text files (>256 KB up to 8 MB) by slice instead of rejecting them outright
   if (stat.size > MAX_FILE_BYTES) {
-    throw new Error(`File exceeds ${MAX_FILE_BYTES} byte limit (${stat.size} bytes).`);
+    const start = Math.max(1, startLine ?? 1);
+    const effectiveCap = cfg.maxReadLines > 0 ? cfg.maxReadLines : DEFAULT_MAX_READ_LINES;
+    const isExplicitEnd = endLine !== undefined && endLine > 0;
+    const maxEnd = isExplicitEnd ? Math.max(start, endLine) : start + effectiveCap - 1;
+
+    const { lines: slice, totalLines, actualEnd } = await readLargeFileLineSlice(target, stat.size, start, maxEnd);
+    if (slice.length === 0) {
+      return {
+        text: `[${filePath} · startLine ${start} is past EOF (${totalLines} lines)]`,
+        rangeLabel: `eof/${totalLines}`,
+      };
+    }
+
+    const capped = !isExplicitEnd && totalLines > actualEnd;
+    const sizeKb = Math.round(stat.size / 1024);
+    const capHint = capped
+      ? ` · large file (${sizeKb} KB), capped at ${effectiveCap} lines; pass startLine=${actualEnd + 1} to continue`
+      : "";
+    const header = `[${filePath} · lines ${start}-${actualEnd} of ${totalLines}${capHint}]`;
+    return {
+      text: `${header}\n${slice.join("\n")}`,
+      rangeLabel: `${start}-${actualEnd}/${totalLines}`,
+    };
   }
 
   const rawBuf = await fs.readFile(target);
@@ -377,7 +409,10 @@ export function createMcpServer(
         const t0 = Date.now();
         const target = await resolveExistingPath(cfg, workspace, dir);
         const root = getWorkspaceRoot(cfg, workspace);
-        const initialMatcher = await loadInitialGitignore(root, target, cfg.respectGitignore);
+        const [initialMatcher, projectRootIgnored] = await Promise.all([
+          loadInitialGitignore(root, target, cfg.respectGitignore),
+          detectProjectRootIgnoredDirs(root),
+        ]);
         const effectiveDepth = depth ?? (pattern ? 10 : 1);
         const patternFilter = compileIncludeFilter(pattern);
 
@@ -398,11 +433,13 @@ export function createMcpServer(
           });
 
           const indent = "  ".repeat(currentDepth - 1);
+          const isAtWorkspaceRoot = current === root;
           for (const e of entries) {
-            if (IGNORED_DIRS.has(e.name)) continue;
+            const isDir = e.isDirectory();
+            if (e.name === ".git" || (isDir && IGNORED_DIRS.has(e.name))) continue;
+            if (isDir && isAtWorkspaceRoot && projectRootIgnored.has(e.name)) continue;
             const full = path.join(current, e.name);
             const relPosix = path.relative(root, full).replace(/\\/g, "/");
-            const isDir = e.isDirectory();
             if (cfg.respectGitignore && !relPosix.startsWith("..") && matcher.isIgnored(relPosix, isDir)) {
               continue;
             }
@@ -481,6 +518,7 @@ export function createMcpServer(
         const t0 = Date.now();
         const startDir = await resolveExistingPath(cfg, workspace, dir);
         const root = getWorkspaceRoot(cfg, workspace);
+        const projectRootIgnored = await detectProjectRootIgnoredDirs(root);
         const policy = getEffectiveWorkspacePolicy(cfg, workspace);
         const blockSensitiveEnv = policy.mode !== "full";
         const includeFilter = compileIncludeFilter(include);
@@ -499,6 +537,7 @@ export function createMcpServer(
           blockSensitiveEnv,
           include,
           includeFilter,
+          extraRootIgnoredDirs: projectRootIgnored,
         });
 
         let grouped: FileHits[] = [];
@@ -513,12 +552,14 @@ export function createMcpServer(
             if (current !== startDir && isSkippableFsError(err)) return;
             throw err;
           }
+          const isAtWorkspaceRoot = current === root;
           for (const e of entries) {
             if (totalCollected >= maxResults) break;
-            if (IGNORED_DIRS.has(e.name)) continue;
+            const isDir = e.isDirectory();
+            if (e.name === ".git" || (isDir && IGNORED_DIRS.has(e.name))) continue;
+            if (isDir && isAtWorkspaceRoot && projectRootIgnored.has(e.name)) continue;
             const full = path.join(current, e.name);
             const relPosix = path.relative(root, full).replace(/\\/g, "/");
-            const isDir = e.isDirectory();
 
             if (cfg.respectGitignore && !relPosix.startsWith("..") && matcher.isIgnored(relPosix, isDir)) {
               continue;
@@ -537,7 +578,7 @@ export function createMcpServer(
               let buf: Buffer;
               try {
                 const stat = await fs.stat(full);
-                if (stat.size > MAX_FILE_BYTES) continue;
+                if (stat.size > MAX_SEARCH_FILE_BYTES) continue;
                 buf = await fs.readFile(full);
               } catch (err) {
                 if (isSkippableFsError(err)) continue;

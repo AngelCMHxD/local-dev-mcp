@@ -3,7 +3,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { isSensitiveEnvFile, isSensitiveMcpStateFile } from "./jail.ts";
 import { expandIncludePatterns, isBinaryExtension, isNoisySearchFile } from "./optimize.ts";
-import { IGNORED_DIRS, IGNORED_SEARCH_FILES, MAX_FILE_BYTES, type ExecError } from "./types.ts";
+import { IGNORED_DIRS, IGNORED_SEARCH_FILES, MAX_SEARCH_FILE_BYTES, type ExecError } from "./types.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -26,6 +26,7 @@ export interface RipgrepSearchOptions {
   blockSensitiveEnv: boolean;
   include?: string;
   includeFilter: ((relPosix: string) => boolean) | null;
+  extraRootIgnoredDirs?: ReadonlySet<string>;
 }
 
 export interface RipgrepSearchResult {
@@ -80,7 +81,7 @@ export function buildRgArgs(opts: RipgrepSearchOptions): string[] {
     "--ignore-case",
     "--color=never",
     "--no-messages",
-    `--max-filesize=${MAX_FILE_BYTES}`,
+    `--max-filesize=${MAX_SEARCH_FILE_BYTES}`,
   ];
 
   if (!opts.isRegex) args.push("--fixed-strings");
@@ -98,6 +99,11 @@ export function buildRgArgs(opts: RipgrepSearchOptions): string[] {
 
   for (const dir of IGNORED_DIRS) {
     args.push(`--iglob=!${dir}/**`);
+  }
+  if (opts.extraRootIgnoredDirs && opts.extraRootIgnoredDirs.size > 0 && opts.startDir === opts.root) {
+    for (const dir of opts.extraRootIgnoredDirs) {
+      args.push(`--iglob=!/${dir}/**`);
+    }
   }
   for (const file of IGNORED_SEARCH_FILES) {
     args.push(`--iglob=!${file}`);
