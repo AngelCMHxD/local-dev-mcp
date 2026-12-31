@@ -76,6 +76,24 @@ bun start --yes \
 3. Complete the OAuth popup by pasting the OTP printed in your terminal.
 4. *(Optional)* Upload `SKILL.md` under **Menu → Customize → Skills → Create → Upload** and invoke `@local-dev-mcp` alongside your connector for a (probably?) better coding workflow
 
+### Connect with Desktop / CLI MCP Clients
+
+Any Streamable HTTP MCP client that supports OAuth 2.1 with RFC 8252 loopback redirect URIs (`http://localhost`, `http://127.0.0.1`, `http://[::1]`)—such as **Antigravity**, **Claude Code**, **Cursor**, **VS Code**, or **Gemini CLI**—can connect directly. This is especially useful for controlling another machine remotely (such as a laptop or VPS).
+
+For **Antigravity**, add the server to `~/.gemini/config/mcp_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "remote-dev": {
+      "url": "https://your-tunnel.example.com/mcp"
+    }
+  }
+}
+```
+
+When prompted to authenticate, complete the OAuth browser flow by pasting the one-time pairing code printed in the server terminal.
+
 ## Permission Modes
 
 All permission checks are enforced locally by the server (Gemini Web browser prompts are suppressed by default unless `--browser-prompts` is passed, so modes like turbo or full aren't bottle-necked by approvals on the web UI).

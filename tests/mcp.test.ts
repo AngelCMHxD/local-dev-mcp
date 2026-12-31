@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import express from "express";
+import { NodeStreamableHTTPServerTransport } from "@modelcontextprotocol/node";
 import { InMemoryTransport } from "@modelcontextprotocol/server";
 import {
   AuthStore,
@@ -386,9 +387,20 @@ describe("auth & config helpers", () => {
     expect(safeEqual("abc", "abcd")).toBe(false);
   });
 
-  test("validates https redirect URIs only", () => {
+  test("validates https and RFC 8252 loopback http redirect URIs", () => {
     expect(isValidRedirectUri("https://example.com/oauth/callback")).toBe(true);
-    expect(isValidRedirectUri("http://localhost:3000/cb")).toBe(false);
+    expect(isValidRedirectUri("http://localhost:3000/cb")).toBe(true);
+    expect(isValidRedirectUri("http://127.0.0.1:8765/callback")).toBe(true);
+    expect(isValidRedirectUri("http://[::1]:8765/callback")).toBe(true);
+
+    expect(isValidRedirectUri("http://example.com/cb")).toBe(false);
+    expect(isValidRedirectUri("http://192.168.1.10:3000/cb")).toBe(false);
+    expect(isValidRedirectUri("http://localhost.evil.com/cb")).toBe(false);
+    expect(isValidRedirectUri("http://127.0.0.1:8765/cb#frag")).toBe(false);
+    expect(isValidRedirectUri("http://127.0.0.1:8765/cb#")).toBe(false);
+    expect(isValidRedirectUri("https://example.com/cb#frag")).toBe(false);
+    expect(isValidRedirectUri("http://user:pass@localhost:3000/cb")).toBe(false);
+    expect(isValidRedirectUri("https://user:pass@example.com/cb")).toBe(false);
     expect(isValidRedirectUri("javascript:alert(1)")).toBe(false);
   });
 
@@ -2163,6 +2175,186 @@ describe("OAuth HTTP integration", () => {
       expect(saw429).toBe(true);
     } finally {
       server.close();
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("full loopback OAuth flow (/register -> /authorize -> /token -> POST /mcp)", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "mcp-oauth-loopback-"));
+    const workspaceDir = path.join(tmpDir, "workspace");
+    await fs.mkdir(workspaceDir, { recursive: true });
+    const publicUrl = "https://mcp.example.test";
+    const store = new AuthStore(path.join(tmpDir, "tokens.json"));
+    const pairingCode = store.mintPairingCode();
+    const processManager = new ProcessManager();
+    const authorizeEvents: Array<{
+      pairingCode: string;
+      clientId: string;
+      clientName?: string;
+      hostname: string;
+    }> = [];
+
+    const cfg: RuntimeConfig = {
+      port: 3456,
+      publicUrl,
+      workspaces: new Map([["app", workspaceDir]]),
+      defaultWorkspace: "app",
+      mode: "turbo",
+      presets: new Set<CommandPreset>(["git-read"]),
+      browserPrompts: false,
+      headless: true,
+      maxOutputChars: 24_000,
+      maxReadLines: 400,
+      respectGitignore: true,
+      stripAnsi: true,
+      compactOutput: true,
+      activityLog: false,
+      verboseLog: false,
+      clipboard: false,
+      disabledTools: new Set(),
+    };
+
+    const app = express();
+    app.use(express.json());
+    app.use(express.urlencoded({ extended: false }));
+    registerOAuthRoutes(app, publicUrl, store, {
+      onAuthorizePage(info) {
+        authorizeEvents.push(info);
+      },
+    });
+    app.post("/mcp", createBearerAuthMiddleware(publicUrl, store), async (req, res) => {
+      const mcpServer = createMcpServer(cfg, async () => true, processManager);
+      const transport = new NodeStreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+      res.on("close", () => {
+        transport.close();
+        mcpServer.close();
+      });
+      await mcpServer.connect(transport);
+      await transport.handleRequest(req, res, req.body);
+    });
+
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, "127.0.0.1", () => resolve(s));
+    });
+    const addr = server.address();
+    const base = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+    const redirectUri = "http://127.0.0.1:12345/callback";
+
+    try {
+      // 1. Unauthenticated POST /mcp returns 401 with resource_metadata challenge
+      const unauth = await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+      });
+      expect(unauth.status).toBe(401);
+      expect(unauth.headers.get("www-authenticate")).toContain("oauth-protected-resource/mcp");
+
+      // 2. Register desktop client with loopback redirect URI
+      const regRes = await fetch(`${base}/register`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ redirect_uris: [redirectUri], client_name: "Antigravity" }),
+      });
+      expect(regRes.status).toBe(201);
+      const regBody = (await regRes.json()) as {
+        client_id: string;
+        redirect_uris: string[];
+        client_name?: string;
+      };
+      expect(regBody.redirect_uris).toEqual([redirectUri]);
+      expect(regBody.client_name).toBe("Antigravity");
+      const { client_id } = regBody;
+
+      const verifier = "loopback-pkce-verifier-0123456789abcdef0123456789";
+      const challenge = sha256Base64Url(verifier);
+
+      // 3. GET /authorize renders client name and host:port
+      const authGet = await fetch(
+        `${base}/authorize?client_id=${client_id}&redirect_uri=${encodeURIComponent(redirectUri)}&state=loopback-state&code_challenge=${challenge}&code_challenge_method=S256`
+      );
+      expect(authGet.status).toBe(200);
+      const html = await authGet.text();
+      expect(html).toContain("Antigravity");
+      expect(html).toContain("127.0.0.1:12345");
+      expect(authorizeEvents).toEqual([
+        {
+          pairingCode,
+          clientId: client_id,
+          clientName: "Antigravity",
+          hostname: "127.0.0.1:12345",
+        },
+      ]);
+      const csrfToken = /name="csrf_token" value="([^"]+)"/.exec(html)?.[1] ?? "";
+      expect(csrfToken.length).toBeGreaterThan(10);
+
+      // 4. POST /authorize redirects back to loopback callback with code, iss, and state
+      const authPost = await fetch(`${base}/authorize`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          client_id,
+          redirect_uri: redirectUri,
+          state: "loopback-state",
+          code_challenge: challenge,
+          csrf_token: csrfToken,
+          pairing_code: pairingCode,
+        }),
+        redirect: "manual",
+      });
+      expect(authPost.status).toBe(302);
+      const loc = new URL(authPost.headers.get("location")!);
+      expect(`${loc.origin}${loc.pathname}`).toBe(redirectUri);
+      expect(loc.searchParams.get("state")).toBe("loopback-state");
+      expect(loc.searchParams.get("iss")).toBe(publicUrl);
+      const authCode = loc.searchParams.get("code")!;
+      expect(authCode.length).toBeGreaterThan(0);
+
+      // 5. POST /token exchanges code + verifier for Bearer tokens
+      const tokRes = await fetch(`${base}/token`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          client_id,
+          code: authCode,
+          redirect_uri: redirectUri,
+          code_verifier: verifier,
+        }),
+      });
+      expect(tokRes.status).toBe(200);
+      const tok = (await tokRes.json()) as { access_token: string; refresh_token: string };
+      expect(tok.access_token.length).toBeGreaterThan(0);
+      expect(tok.refresh_token.length).toBeGreaterThan(0);
+
+      // 6. Authenticated POST /mcp initialize succeeds
+      const mcpRes = await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${tok.access_token}`,
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "Antigravity", version: "1.0.0" },
+          },
+        }),
+      });
+      expect(mcpRes.status).toBe(200);
+      const mcpBody = await mcpRes.text();
+      expect(mcpBody).toContain("local-dev-mcp");
+    } finally {
+      server.close();
+      processManager.stopAll();
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
