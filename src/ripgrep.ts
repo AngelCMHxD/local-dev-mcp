@@ -3,7 +3,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { isSensitiveEnvFile, isSensitiveMcpStateFile } from "./jail.ts";
 import { expandIncludePatterns, isBinaryExtension, isNoisySearchFile } from "./optimize.ts";
-import { IGNORED_DIRS, IGNORED_SEARCH_FILES, MAX_SEARCH_FILE_BYTES, type ExecError } from "./types.ts";
+import { FS_WALK_TIMEOUT_MS, IGNORED_DIRS, IGNORED_SEARCH_FILES, MAX_SEARCH_FILE_BYTES, type ExecError } from "./types.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -27,11 +27,15 @@ export interface RipgrepSearchOptions {
   include?: string;
   includeFilter: ((relPosix: string) => boolean) | null;
   extraRootIgnoredDirs?: ReadonlySet<string>;
+  signal?: AbortSignal;
+  timeoutMs?: number;
 }
 
 export interface RipgrepSearchResult {
   grouped: FileHits[];
   totalCollected: number;
+  timedOut?: boolean;
+  aborted?: boolean;
 }
 
 let rgAvailableCache: boolean | null = null;
@@ -131,6 +135,9 @@ export function buildRgArgs(opts: RipgrepSearchOptions): string[] {
  * Returns null if rg is unavailable or errors out so callers can fall back cleanly.
  */
 export async function searchWithRipgrep(opts: RipgrepSearchOptions): Promise<RipgrepSearchResult | null> {
+  if (opts.signal?.aborted) {
+    return { grouped: [], totalCollected: 0, aborted: true };
+  }
   if (!(await isRipgrepAvailable())) return null;
 
   const args = buildRgArgs(opts);
@@ -138,8 +145,9 @@ export async function searchWithRipgrep(opts: RipgrepSearchOptions): Promise<Rip
   try {
     const res = await execFileAsync("rg", args, {
       cwd: opts.startDir,
-      timeout: 15_000,
+      timeout: opts.timeoutMs ?? FS_WALK_TIMEOUT_MS,
       maxBuffer: 2 * 1024 * 1024,
+      signal: opts.signal,
     });
     stdout = res.stdout;
   } catch (err) {
@@ -148,7 +156,19 @@ export async function searchWithRipgrep(opts: RipgrepSearchOptions): Promise<Rip
     if (e.code === 1) {
       return { grouped: [], totalCollected: 0 };
     }
-    return null;
+    if (opts.signal?.aborted || e.code === "ABORT_ERR" || e.name === "AbortError") {
+      return { grouped: [], totalCollected: 0, aborted: true };
+    }
+    // Never fall back to the slower JS walker when ripgrep timed out
+    if (e.killed || e.signal === "SIGTERM" || e.signal === "SIGKILL" || e.code === "ETIMEDOUT") {
+      return { grouped: [], totalCollected: 0, timedOut: true };
+    }
+    // If maxBuffer was exceeded, parse the partial stdout already captured instead of falling back to JS walk
+    if (e.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" && typeof e.stdout === "string" && e.stdout.trim()) {
+      stdout = e.stdout;
+    } else {
+      return null;
+    }
   }
 
   if (!stdout.trim()) {

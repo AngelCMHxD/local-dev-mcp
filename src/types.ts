@@ -151,6 +151,7 @@ export const MAX_OUTPUT_CHARS = 24_000;
 export const DEFAULT_MAX_READ_LINES = 400;
 export const CMD_TIMEOUT_MS = 30_000;
 export const MAX_CMD_TIMEOUT_MS = 300_000;
+export const FS_WALK_TIMEOUT_MS = 15_000;
 export const MAX_CMD_BUFFER_BYTES = 4 * 1024 * 1024;
 export const APPROVAL_TIMEOUT_MS = 45_000;
 export const IGNORED_DIRS = new Set([
