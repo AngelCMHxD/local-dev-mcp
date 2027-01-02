@@ -25,10 +25,18 @@ export function sha256Base64Url(input: string): string {
   return crypto.createHash("sha256").update(input).digest("base64url");
 }
 
+const LOOPBACK_REDIRECT_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
 export function isValidRedirectUri(uri: unknown): uri is string {
-  if (typeof uri !== "string") return false;
+  if (typeof uri !== "string" || uri.includes("#")) return false;
   try {
-    return new URL(uri).protocol === "https:";
+    const url = new URL(uri);
+    if (url.hash !== "" || url.username !== "" || url.password !== "") return false;
+    if (url.protocol === "https:") return true;
+    if (url.protocol === "http:") {
+      return LOOPBACK_REDIRECT_HOSTS.has(url.hostname);
+    }
+    return false;
   } catch {
     return false;
   }
@@ -494,6 +502,7 @@ export function registerOAuthRoutes(
     }
 
     const client = store.clients.get(client_id);
+    const redirectHost = new URL(redirect_uri).host;
     const csrfToken = store.issueCsrfToken({ client_id, redirect_uri, code_challenge });
     res.type("html").send(
       renderAuthorizePage({
@@ -501,7 +510,7 @@ export function registerOAuthRoutes(
         redirectUri: redirect_uri,
         state,
         codeChallenge: code_challenge,
-        hostname: new URL(redirect_uri).hostname,
+        hostname: redirectHost,
         clientName: client?.client_name,
         csrfToken,
       })
@@ -510,7 +519,7 @@ export function registerOAuthRoutes(
       pairingCode: store.bootPairingCode,
       clientId: client_id,
       ...(client?.client_name ? { clientName: client.client_name } : {}),
-      hostname: new URL(redirect_uri).hostname,
+      hostname: redirectHost,
     });
   });
 
