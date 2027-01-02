@@ -16,6 +16,10 @@ export type CommandSafetyVerdict =
   | { action: "block"; reason: string }
   | { action: "confirm"; category: string; reason: string };
 
+export interface CommandSafetyOptions {
+  allowSystemCommands?: boolean;
+}
+
 const DISK_DESTRUCTIVE_CMDS = new Set([
   "diskpart",
   "fdisk",
@@ -631,7 +635,8 @@ function evaluateCmdNode(
   currentCwd: string,
   workspaceRoot: string,
   mode: PermissionMode,
-  depth: number
+  depth: number,
+  allowSystemCommands: boolean
 ): { verdict: CommandSafetyVerdict; nextCwd: string } {
   if (depth > 4) {
     return {
@@ -664,7 +669,7 @@ function evaluateCmdNode(
   if (PREFIX_WRAPPERS.has(cmdName)) {
     const inner = unwrapPrefixWrapper(cmdName, cmdArgs);
     if (inner.length > 0) {
-      return evaluateCmdNode(inner, [], currentCwd, workspaceRoot, mode, depth + 1);
+      return evaluateCmdNode(inner, [], currentCwd, workspaceRoot, mode, depth + 1, allowSystemCommands);
     }
     return { verdict, nextCwd: currentCwd };
   }
@@ -687,29 +692,54 @@ function evaluateCmdNode(
       const gluedCmd = lower.match(/^\/[ck](.+)$/);
       if (cmdName === "cmd" && gluedCmd?.[1]) {
         const payload = [arg.slice(2), ...cmdArgs.slice(i + 1)].join(" ");
-        const nestedVerdict = evaluateNodes(parseShellNodes(payload), currentCwd, workspaceRoot, mode, depth + 1);
+        const nestedVerdict = evaluateNodes(
+          parseShellNodes(payload),
+          currentCwd,
+          workspaceRoot,
+          mode,
+          depth + 1,
+          allowSystemCommands
+        );
         return { verdict: mergeVerdicts(verdict, nestedVerdict), nextCwd: currentCwd };
       }
       if (["/c", "/k", "-c", "-command", "-cmd"].includes(lower) || /^-[a-z]*c[a-z]*$/i.test(arg)) {
         const payload = cmdArgs.slice(i + 1).join(" ");
-        const nestedVerdict = evaluateNodes(parseShellNodes(payload), currentCwd, workspaceRoot, mode, depth + 1);
+        const nestedVerdict = evaluateNodes(
+          parseShellNodes(payload),
+          currentCwd,
+          workspaceRoot,
+          mode,
+          depth + 1,
+          allowSystemCommands
+        );
         return { verdict: mergeVerdicts(verdict, nestedVerdict), nextCwd: currentCwd };
       }
     }
     return { verdict, nextCwd: currentCwd };
   }
 
-  if (DISK_DESTRUCTIVE_CMDS.has(cmdName) || cmdName.startsWith("mkfs")) {
-    return { verdict: { action: "block", reason: `"${stripped[0]}" is not allowed.` }, nextCwd: currentCwd };
-  }
-  if (cmdName === "format" && cmdArgs.some((a) => /^[a-zA-Z]:$/.test(a) || /^\/fs:/i.test(a))) {
-    return { verdict: { action: "block", reason: "formatting drives is not allowed." }, nextCwd: currentCwd };
-  }
-  if (cmdName === "dd" && cmdArgs.some((a) => /^of=(\/dev\/|\\\\\.\\)/i.test(a))) {
-    return { verdict: { action: "block", reason: "raw device writes with dd are not allowed." }, nextCwd: currentCwd };
-  }
-  if (cmdName === "cipher" && cmdArgs.some((a) => /^\/w/i.test(a))) {
-    return { verdict: { action: "block", reason: "disk wiping with cipher /w is not allowed." }, nextCwd: currentCwd };
+  const systemDiskReason =
+    DISK_DESTRUCTIVE_CMDS.has(cmdName) || cmdName.startsWith("mkfs")
+      ? `"${stripped[0]}" is not allowed.`
+      : cmdName === "format" && cmdArgs.some((a) => /^[a-zA-Z]:$/.test(a) || /^\/fs:/i.test(a))
+        ? "formatting drives is not allowed."
+        : cmdName === "dd" && cmdArgs.some((a) => /^of=(\/dev\/|\\\\\.\\)/i.test(a))
+          ? "raw device writes with dd are not allowed."
+          : cmdName === "cipher" && cmdArgs.some((a) => /^\/w/i.test(a))
+            ? "disk wiping with cipher /w is not allowed."
+            : null;
+
+  if (systemDiskReason) {
+    if (!allowSystemCommands) {
+      return { verdict: { action: "block", reason: systemDiskReason }, nextCwd: currentCwd };
+    }
+    if (mode !== "full") {
+      verdict = mergeVerdicts(verdict, {
+        action: "confirm",
+        category: "system-disk",
+        reason: `system/disk command "${stripped[0]}" requires approval`,
+      });
+    }
   }
 
   if (cmdName === "robocopy") {
@@ -786,7 +816,15 @@ function evaluateCmdNode(
               });
             }
           }
-          const innerRes = evaluateCmdNode(innerTokens, [], currentCwd, workspaceRoot, mode, depth + 1);
+          const innerRes = evaluateCmdNode(
+            innerTokens,
+            [],
+            currentCwd,
+            workspaceRoot,
+            mode,
+            depth + 1,
+            allowSystemCommands
+          );
           verdict = mergeVerdicts(verdict, innerRes.verdict);
           if (verdict.action === "block") return { verdict, nextCwd: currentCwd };
         }
@@ -811,7 +849,15 @@ function evaluateCmdNode(
           reason: `xargs ${innerTokens[0]} deletes piped paths`,
         });
       }
-      const innerRes = evaluateCmdNode(innerTokens, [], currentCwd, workspaceRoot, mode, depth + 1);
+      const innerRes = evaluateCmdNode(
+        innerTokens,
+        [],
+        currentCwd,
+        workspaceRoot,
+        mode,
+        depth + 1,
+        allowSystemCommands
+      );
       verdict = mergeVerdicts(verdict, innerRes.verdict);
       if (verdict.action === "block") return { verdict, nextCwd: currentCwd };
     }
@@ -849,7 +895,8 @@ function evaluateNodes(
   initialCwd: string,
   workspaceRoot: string,
   mode: PermissionMode,
-  depth: number
+  depth: number,
+  allowSystemCommands: boolean
 ): CommandSafetyVerdict {
   let verdict: CommandSafetyVerdict = { action: "allow" };
   let currentCwd = initialCwd;
@@ -857,11 +904,26 @@ function evaluateNodes(
   for (const node of nodes) {
     if (node.kind === "subshell") {
       // Subshell directory changes are scoped and do not leak to sibling commands
-      const subVerdict = evaluateNodes(node.children, currentCwd, workspaceRoot, mode, depth + 1);
+      const subVerdict = evaluateNodes(
+        node.children,
+        currentCwd,
+        workspaceRoot,
+        mode,
+        depth + 1,
+        allowSystemCommands
+      );
       verdict = mergeVerdicts(verdict, subVerdict);
       if (verdict.action === "block") return verdict;
     } else {
-      const res = evaluateCmdNode(node.tokens, node.redirects, currentCwd, workspaceRoot, mode, depth);
+      const res = evaluateCmdNode(
+        node.tokens,
+        node.redirects,
+        currentCwd,
+        workspaceRoot,
+        mode,
+        depth,
+        allowSystemCommands
+      );
       verdict = mergeVerdicts(verdict, res.verdict);
       if (verdict.action === "block") return verdict;
       currentCwd = res.nextCwd;
@@ -875,9 +937,10 @@ export function evaluateCommandSafety(
   args: string[],
   safeCwd: string,
   workspaceRoot: string,
-  mode: PermissionMode
+  mode: PermissionMode,
+  opts?: CommandSafetyOptions
 ): CommandSafetyVerdict {
   const nodes: ParsedNode[] =
     args.length > 0 ? [{ kind: "cmd", tokens: [command, ...args], redirects: [] }] : parseShellNodes(command);
-  return evaluateNodes(nodes, safeCwd, workspaceRoot, mode, 0);
+  return evaluateNodes(nodes, safeCwd, workspaceRoot, mode, 0, Boolean(opts?.allowSystemCommands));
 }

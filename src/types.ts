@@ -43,6 +43,7 @@ export interface OptimizationConfig {
   activityLog: boolean;
   verboseLog: boolean;
   clipboard: boolean;
+  allowSystemCommands: boolean;
   disabledTools: Set<string>;
 }
 
@@ -55,6 +56,7 @@ export interface YamlOptionsConfig {
   activityLog?: boolean;
   verbose?: boolean;
   clipboard?: boolean;
+  allowSystemCommands?: boolean;
   disabledTools?: string[];
 }
 
@@ -98,6 +100,7 @@ export interface SavedConfig {
   activityLog?: boolean;
   verboseLog?: boolean;
   clipboard?: boolean;
+  allowSystemCommands?: boolean;
   tunnel?: TunnelProvider;
   disabledTools?: string[];
 }

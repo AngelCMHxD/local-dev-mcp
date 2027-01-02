@@ -136,6 +136,9 @@ async function main() {
         `verbose=${cfg.verboseLog ? "on" : "off"}`,
         `clipboard=${cfg.clipboard ? "on" : "off"}`,
       ];
+      if (cfg.allowSystemCommands) {
+        optParts.push("sysCmds=on");
+      }
       if (cfg.disabledTools.size > 0) {
         optParts.push(`disabled=[${[...cfg.disabledTools].join(",")}]`);
       }
@@ -154,6 +157,9 @@ async function main() {
       ];
       if (store.bootPairingCode) lines.push(`\nOne-time OAuth Pairing Code:\n  ${store.bootPairingCode}`);
       if (cfg.mode === "full") lines.push(`\n⚠ WARNING: FULL UNRESTRICTED ACCESS ENABLED`);
+      if (cfg.allowSystemCommands) {
+        lines.push(`\n⚠ WARNING: SYSTEM/DISK COMMANDS ENABLED (parted, fdisk, mkfs, dd, reboot...)`);
+      }
 
       if (cfg.headless) {
         console.log(lines.join("\n"));

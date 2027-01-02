@@ -699,6 +699,7 @@ describe("MCP tools optimizations", () => {
     activityLog: false,
     verboseLog: false,
     clipboard: false,
+    allowSystemCommands: false,
     disabledTools: new Set(),
     ...overrides,
   });
@@ -1385,6 +1386,7 @@ describe("command activity log formatting", () => {
         activityLog: true,
         verboseLog: false,
         clipboard: false,
+        allowSystemCommands: false,
         disabledTools: new Set(),
       };
       const client = await createTestClient(cfg);
@@ -1711,6 +1713,7 @@ describe("ProcessManager & unified process tool", () => {
       activityLog: false,
       verboseLog: false,
       clipboard: false,
+      allowSystemCommands: false,
       disabledTools: new Set(),
       ...overrides,
     });
@@ -1865,6 +1868,7 @@ describe("read_image tool", () => {
         activityLog: false,
         verboseLog: false,
         clipboard: false,
+        allowSystemCommands: false,
         disabledTools: new Set(),
       };
 
@@ -2212,6 +2216,7 @@ describe("OAuth HTTP integration", () => {
       activityLog: false,
       verboseLog: false,
       clipboard: false,
+      allowSystemCommands: false,
       disabledTools: new Set(),
     };
 
@@ -2909,6 +2914,7 @@ describe("game-dev/3D support & large text file streaming slices", () => {
         activityLog: false,
         verboseLog: false,
         clipboard: false,
+        allowSystemCommands: false,
         disabledTools: new Set(),
       };
       const client = await createTestClient(cfg);
@@ -3013,6 +3019,7 @@ describe("game-dev/3D support & large text file streaming slices", () => {
         activityLog: false,
         verboseLog: false,
         clipboard: false,
+        allowSystemCommands: false,
         disabledTools: new Set(),
       };
 
@@ -3082,6 +3089,7 @@ describe("bounded filesystem walks & cancellation", () => {
         activityLog: false,
         verboseLog: false,
         clipboard: false,
+        allowSystemCommands: false,
         disabledTools: new Set(),
       };
 
@@ -3144,6 +3152,7 @@ describe("bounded filesystem walks & cancellation", () => {
         activityLog: false,
         verboseLog: false,
         clipboard: false,
+        allowSystemCommands: false,
         disabledTools: new Set(),
       };
 
@@ -3162,5 +3171,87 @@ describe("bounded filesystem walks & cancellation", () => {
     } finally {
       await fs.rm(tmpRoot, { recursive: true, force: true });
     }
+  });
+});
+
+describe("allowSystemCommands opt-in toggle", () => {
+  test("keeps disk/partition/power commands blocked by default, escalates in jailed modes, and allows in full when opted in", async () => {
+    const tmpDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "mcp-syscmds-")));
+    try {
+      const systemCases: Array<[string, string[]]> = [
+        ["parted /dev/nvme0n1 print", []],
+        ["sudo parted -s /dev/nvme0n1 mkpart primary ext4 1MiB 100%", []],
+        ["fdisk -l", []],
+        ["sfdisk -d /dev/sda", []],
+        ["wipefs -a /dev/sdb1", []],
+        ["mkfs.ext4 /dev/sdb1", []],
+        ["dd if=/dev/zero of=/dev/sdb bs=1M count=1", []],
+        ["reboot", []],
+      ];
+
+      for (const [cmd, args] of systemCases) {
+        expect(evaluateCommandSafety(cmd, args, tmpDir, tmpDir, "turbo").action).toBe("block");
+        expect(evaluateCommandSafety(cmd, args, tmpDir, tmpDir, "full").action).toBe("block");
+
+        const turboOptIn = evaluateCommandSafety(cmd, args, tmpDir, tmpDir, "turbo", {
+          allowSystemCommands: true,
+        });
+        expect(turboOptIn.action).toBe("confirm");
+        if (turboOptIn.action === "confirm") {
+          expect(turboOptIn.category).toBe("system-disk");
+        }
+
+        const autoOptIn = evaluateCommandSafety(cmd, args, tmpDir, tmpDir, "auto", {
+          allowSystemCommands: true,
+        });
+        expect(autoOptIn.action).toBe("confirm");
+
+        const fullOptIn = evaluateCommandSafety(cmd, args, tmpDir, tmpDir, "full", {
+          allowSystemCommands: true,
+        });
+        expect(fullOptIn.action).toBe("allow");
+      }
+
+      // Catastrophic root wipes remain hard-blocked even when allowSystemCommands is enabled
+      expect(
+        evaluateCommandSafety("parted -l && rm -rf /", [], tmpDir, tmpDir, "turbo", {
+          allowSystemCommands: true,
+        }).action
+      ).toBe("block");
+      expect(
+        evaluateCommandSafety("rm -rf ~", [], tmpDir, tmpDir, "full", {
+          allowSystemCommands: true,
+        }).action
+      ).toBe("block");
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("resolves --allow-system-commands, MCP_ALLOW_SYSTEM_COMMANDS, and YAML options.allowSystemCommands", () => {
+    expect(resolveOptimizationConfig({}, {}, {}).allowSystemCommands).toBe(false);
+    expect(
+      resolveOptimizationConfig(parseCliArgs(["--allow-system-commands"]), {}, {}).allowSystemCommands
+    ).toBe(true);
+    expect(
+      resolveOptimizationConfig({}, { MCP_ALLOW_SYSTEM_COMMANDS: "1" }, {}).allowSystemCommands
+    ).toBe(true);
+    expect(
+      resolveOptimizationConfig(
+        parseCliArgs(["--no-allow-system-commands"]),
+        { MCP_ALLOW_SYSTEM_COMMANDS: "1" },
+        {}
+      ).allowSystemCommands
+    ).toBe(false);
+
+    const fromYaml = yamlToSavedConfig({
+      mode: "turbo",
+      options: { allowSystemCommands: true },
+    });
+    expect(fromYaml.allowSystemCommands).toBe(true);
+    expect(resolveOptimizationConfig({}, {}, fromYaml).allowSystemCommands).toBe(true);
+
+    const roundTripped = savedToYamlConfig(fromYaml);
+    expect(roundTripped.options?.allowSystemCommands).toBe(true);
   });
 });

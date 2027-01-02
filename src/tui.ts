@@ -468,6 +468,7 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
       | "stripAnsi"
       | "activityLog"
       | "clipboard"
+      | "allowSystemCommands"
       | "browserPrompts";
     const initialToggles: ToggleKey[] = [];
     if (opt.verboseLog) initialToggles.push("verboseLog");
@@ -476,6 +477,7 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
     if (opt.stripAnsi) initialToggles.push("stripAnsi");
     if (opt.activityLog) initialToggles.push("activityLog");
     if (opt.clipboard) initialToggles.push("clipboard");
+    if (opt.allowSystemCommands) initialToggles.push("allowSystemCommands");
     if (browserPrompts) initialToggles.push("browserPrompts");
 
     const enabledToggles = abortIfCancelled(
@@ -490,6 +492,11 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
           { value: "respectGitignore", label: "Respect .gitignore", hint: "Skip ignored files in list/search" },
           { value: "compactOutput", label: "Compact output", hint: "Tree/grouped search & log compression" },
           { value: "stripAnsi", label: "Strip ANSI", hint: "Clean colors/progress bars & set NO_COLOR=1" },
+          {
+            value: "allowSystemCommands",
+            label: "Allow system/disk commands (⚠)",
+            hint: "Unlock parted, fdisk, mkfs, dd to /dev, reboot (prompts in jailed modes; auto in FULL)",
+          },
           { value: "browserPrompts", label: "Browser prompts", hint: "Trigger client-side destructive tool popups" },
         ],
       })
@@ -501,6 +508,7 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
     opt.respectGitignore = toggleSet.has("respectGitignore");
     opt.compactOutput = toggleSet.has("compactOutput");
     opt.stripAnsi = toggleSet.has("stripAnsi");
+    opt.allowSystemCommands = toggleSet.has("allowSystemCommands");
     browserPrompts = toggleSet.has("browserPrompts");
 
     const rawMaxLines = abortIfCancelled(
@@ -557,6 +565,7 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
     activityLog: opt.activityLog,
     verboseLog: opt.verboseLog,
     clipboard: opt.clipboard,
+    allowSystemCommands: opt.allowSystemCommands,
     ...(opt.disabledTools.size > 0 ? { disabledTools: [...opt.disabledTools] } : { disabledTools: [] }),
   };
 
@@ -787,6 +796,27 @@ export function attachRuntimeHotkeys(cfg: RuntimeConfig, store?: AuthStore): Hot
       });
       return;
     }
+    if (key === "s" || key === "S") {
+      if (cfg.allowSystemCommands) {
+        cfg.allowSystemCommands = false;
+        logHotkey("[system commands: OFF]");
+        return;
+      }
+      runHotkeyPrompt(async () => {
+        const confirmed = await p.confirm({
+          message:
+            "⚠ SYSTEM COMMANDS unlocks disk/partition/power tools (parted, fdisk, mkfs, dd to /dev, reboot, etc.) with approval prompts in jailed modes (auto in FULL). Enable?",
+          initialValue: false,
+        });
+        if (!p.isCancel(confirmed) && confirmed) {
+          cfg.allowSystemCommands = true;
+          p.log.warn("System/disk commands ENABLED. Press 's' to disable.");
+        } else {
+          logHotkey("[system commands: stayed OFF]");
+        }
+      });
+      return;
+    }
     if (key === "c" || key === "C") {
       const endpointUrl = `${cfg.publicUrl}/mcp`;
       void copyToClipboard(endpointUrl).then((copied) => {
@@ -901,7 +931,7 @@ export function attachRuntimeHotkeys(cfg: RuntimeConfig, store?: AuthStore): Hot
       return;
     }
     if (key === "?" || key === "h" || key === "H") {
-      logHotkey("[hotkeys: v=verbose · m=cycle mode · f=toggle FULL (confirm) · w=workspaces · c=copy URL · p=new pairing code · r=revoke sessions · Ctrl+C=stop]");
+      logHotkey("[hotkeys: v=verbose · m=cycle mode · f=toggle FULL (confirm) · s=toggle system cmds (confirm) · w=workspaces · c=copy URL · p=new pairing code · r=revoke sessions · Ctrl+C=stop]");
     }
   };
 
