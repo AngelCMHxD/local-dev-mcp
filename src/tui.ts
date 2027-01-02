@@ -569,7 +569,7 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
     ...(opt.disabledTools.size > 0 ? { disabledTools: [...opt.disabledTools] } : { disabledTools: [] }),
   };
 
-  // 7. Save to config.yaml (with explicit confirmation before persisting `full`)
+  // 7. Save to config.yaml (with explicit confirmation before persisting `full` or `allowSystemCommands`)
   const shouldSaveYaml = abortIfCancelled(
     await p.confirm({
       message: yamlConfig
@@ -580,6 +580,7 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
   );
 
   let persistedMode: PermissionMode = mode === "full" ? "turbo" : mode;
+  let persistedAllowSystemCommands = false;
   if (shouldSaveYaml) {
     if (mode === "full") {
       const saveFull = abortIfCancelled(
@@ -592,14 +593,30 @@ export async function runBootSetup(store: AuthStore): Promise<RuntimeConfig> {
     } else {
       persistedMode = mode;
     }
-    saveYamlConfig(savedToYamlConfig({ ...mergedSaved, mode: persistedMode }, workspaces), configPath);
+    if (opt.allowSystemCommands) {
+      const saveSystemCmds = abortIfCancelled(
+        await p.confirm({
+          message: `⚠ Also save allowSystemCommands (disk/partition/power tools) to ${configFileName} for future boots?`,
+          initialValue: false,
+        })
+      );
+      persistedAllowSystemCommands = Boolean(saveSystemCmds);
+    }
+    saveYamlConfig(
+      savedToYamlConfig(
+        { ...mergedSaved, mode: persistedMode, allowSystemCommands: persistedAllowSystemCommands },
+        workspaces
+      ),
+      configPath
+    );
     p.log.success(`Saved settings to ${configFileName}.`);
   }
 
-  // Keep .mcp-config.json fallback updated (never silently persisting 'full' there)
+  // Keep .mcp-config.json fallback updated (never silently persisting 'full' or 'allowSystemCommands' there)
   saveConfig({
     ...mergedSaved,
     mode: mode === "full" ? "turbo" : mode,
+    allowSystemCommands: false,
   });
 
   // 8. Start auto-tunnel only after setup is confirmed
@@ -947,6 +964,10 @@ export function attachRuntimeHotkeys(cfg: RuntimeConfig, store?: AuthStore): Hot
   return { pause, resume, withPrompt, dispose };
 }
 
+export function isSessionAlwaysAllowable(actionKey: string): boolean {
+  return actionKey !== "destructive:system-disk";
+}
+
 export function createTerminalApprovalGate(
   cfg: RuntimeConfig,
   hotkeys?: Pick<HotkeyController, "pause" | "resume"> & Partial<Pick<HotkeyController, "withPrompt">>
@@ -956,11 +977,12 @@ export function createTerminalApprovalGate(
   const runExclusive = hotkeys?.withPrompt ?? fallbackLock;
 
   return async (actionKey: string, summary: string, detail?: string): Promise<boolean> => {
-    if (sessionAlwaysAllowed.has(actionKey)) return true;
+    const allowAlways = isSessionAlwaysAllowable(actionKey);
+    if (allowAlways && sessionAlwaysAllowed.has(actionKey)) return true;
     if (cfg.headless) return false;
 
     return runExclusive(async () => {
-      if (sessionAlwaysAllowed.has(actionKey)) {
+      if (allowAlways && sessionAlwaysAllowed.has(actionKey)) {
         return true;
       }
       const signal = AbortSignal.timeout(APPROVAL_TIMEOUT_MS);
@@ -972,7 +994,7 @@ export function createTerminalApprovalGate(
           }
           const options = [
             { value: "y", label: "Allow once" },
-            { value: "a", label: `Always allow "${actionKey}" this session` },
+            ...(allowAlways ? [{ value: "a", label: `Always allow "${actionKey}" this session` }] : []),
             ...(detail ? [{ value: "d", label: showDetail ? "Hide diff/details" : "Show diff/details" }] : []),
             { value: "n", label: "Deny" },
           ];
@@ -986,7 +1008,7 @@ export function createTerminalApprovalGate(
           } else if (choice === "d" && detail) {
             showDetail = !showDetail;
             continue;
-          } else if (choice === "a") {
+          } else if (choice === "a" && allowAlways) {
             sessionAlwaysAllowed.add(actionKey);
             return true;
           } else {

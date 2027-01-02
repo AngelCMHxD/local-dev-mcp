@@ -159,13 +159,13 @@ export async function searchWithRipgrep(opts: RipgrepSearchOptions): Promise<Rip
     if (opts.signal?.aborted || e.code === "ABORT_ERR" || e.name === "AbortError") {
       return { grouped: [], totalCollected: 0, aborted: true };
     }
-    // Never fall back to the slower JS walker when ripgrep timed out
-    if (e.killed || e.signal === "SIGTERM" || e.signal === "SIGKILL" || e.code === "ETIMEDOUT") {
-      return { grouped: [], totalCollected: 0, timedOut: true };
-    }
     // If maxBuffer was exceeded, parse the partial stdout already captured instead of falling back to JS walk
+    // (Check before e.killed/e.signal because runtimes may kill the child when maxBuffer trips.)
     if (e.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" && typeof e.stdout === "string" && e.stdout.trim()) {
       stdout = e.stdout;
+    } else if (e.killed || e.signal === "SIGTERM" || e.signal === "SIGKILL" || e.code === "ETIMEDOUT") {
+      // Never fall back to the slower JS walker when ripgrep timed out
+      return { grouped: [], totalCollected: 0, timedOut: true };
     } else {
       return null;
     }

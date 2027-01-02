@@ -65,6 +65,7 @@ import { formatCommandForLog } from "../src/tools.ts";
 import {
   createTerminalPromptLock,
   cyclePermissionMode,
+  isSessionAlwaysAllowable,
 } from "../src/tui.ts";
 import { loadBuiltInPresets } from "../src/presets.ts";
 import type { ApprovalFn, CommandPreset, PermissionMode, RuntimeConfig } from "../src/types.ts";
@@ -3253,5 +3254,11 @@ describe("allowSystemCommands opt-in toggle", () => {
 
     const roundTripped = savedToYamlConfig(fromYaml);
     expect(roundTripped.options?.allowSystemCommands).toBe(true);
+  });
+
+  test("disallows session-wide always-allow caching for destructive:system-disk approvals", () => {
+    expect(isSessionAlwaysAllowable("destructive:system-disk")).toBe(false);
+    expect(isSessionAlwaysAllowable("cmd:npm")).toBe(true);
+    expect(isSessionAlwaysAllowable("write:src/index.ts")).toBe(true);
   });
 });

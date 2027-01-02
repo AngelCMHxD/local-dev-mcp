@@ -1251,8 +1251,8 @@ export function createMcpServer(
           const safeEnv = buildSafeEnv(policy.mode, cfg.stripAnsi);
 
           const safety = evaluateCommandSafety(command, args, safeCwd, workspaceRoot, policy.mode, {
-          allowSystemCommands: cfg.allowSystemCommands,
-        });
+            allowSystemCommands: cfg.allowSystemCommands,
+          });
           if (safety.action === "block") {
             throw new Error(`Blocked dangerous command: ${safety.reason}`);
           }
