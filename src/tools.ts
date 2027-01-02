@@ -991,7 +991,9 @@ export function createMcpServer(
         const policy = getEffectiveWorkspacePolicy(cfg, workspace);
         const safeEnv = buildSafeEnv(policy.mode, cfg.stripAnsi);
 
-        const safety = evaluateCommandSafety(command, args, safeCwd, workspaceRoot, policy.mode);
+        const safety = evaluateCommandSafety(command, args, safeCwd, workspaceRoot, policy.mode, {
+          allowSystemCommands: cfg.allowSystemCommands,
+        });
         if (safety.action === "block") {
           throw new Error(`Blocked dangerous command: ${safety.reason}`);
         }
@@ -1140,7 +1142,9 @@ export function createMcpServer(
           const policy = getEffectiveWorkspacePolicy(cfg, workspace);
           const safeEnv = buildSafeEnv(policy.mode, cfg.stripAnsi);
 
-          const safety = evaluateCommandSafety(command, args, safeCwd, workspaceRoot, policy.mode);
+          const safety = evaluateCommandSafety(command, args, safeCwd, workspaceRoot, policy.mode, {
+          allowSystemCommands: cfg.allowSystemCommands,
+        });
           if (safety.action === "block") {
             throw new Error(`Blocked dangerous command: ${safety.reason}`);
           }

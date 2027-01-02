@@ -140,6 +140,12 @@ export function resolveOptimizationConfig(
     saved.clipboard ??
     true;
 
+  const allowSystemCommands =
+    parseBoolValue(flags["allow-system-commands"]) ??
+    parseBoolValue(env.MCP_ALLOW_SYSTEM_COMMANDS) ??
+    saved.allowSystemCommands ??
+    false;
+
   const disabledList =
     parseCsvStrings(flags["disable-tools"]) ??
     parseCsvStrings(env.MCP_DISABLE_TOOLS) ??
@@ -155,6 +161,7 @@ export function resolveOptimizationConfig(
     activityLog,
     verboseLog,
     clipboard,
+    allowSystemCommands,
     disabledTools: new Set(disabledList),
   };
 }
@@ -254,6 +261,7 @@ export function yamlToSavedConfig(yaml: YamlConfig): SavedConfig {
     ...(opt.activityLog !== undefined ? { activityLog: opt.activityLog } : {}),
     ...(opt.verbose !== undefined ? { verboseLog: opt.verbose } : {}),
     ...(opt.clipboard !== undefined ? { clipboard: opt.clipboard } : {}),
+    ...(opt.allowSystemCommands !== undefined ? { allowSystemCommands: opt.allowSystemCommands } : {}),
     ...(opt.disabledTools !== undefined ? { disabledTools: opt.disabledTools } : {}),
   };
 }
@@ -304,6 +312,7 @@ export function savedToYamlConfig(saved: SavedConfig, workspacesMap?: Map<string
       ...(saved.activityLog !== undefined ? { activityLog: saved.activityLog } : {}),
       ...(saved.verboseLog !== undefined ? { verbose: saved.verboseLog } : {}),
       ...(saved.clipboard !== undefined ? { clipboard: saved.clipboard } : {}),
+      ...(saved.allowSystemCommands !== undefined ? { allowSystemCommands: saved.allowSystemCommands } : {}),
       ...(saved.disabledTools !== undefined ? { disabledTools: saved.disabledTools } : {}),
     },
   };

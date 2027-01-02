@@ -97,7 +97,7 @@ Even in `auto` and `turbo` modes, the server enforces layered anti-accidental-de
 - **Safe file moves (`move_file`):** Only operates on regular files and refuses to silently overwrite an existing destination (while still allowing Windows case-only renames).
 - **Strict path jail:** Enforces per-workspace `mode` overrides, blocks symlink escapes (including internal symlinks into `.git`), blocks NTFS alternate data streams (`::$DATA`), normalizes case/trailing dots on Windows, and protects `.git`, `.env*`, `.mcp-tokens.json`, `.mcp-config.json`, and the workspace root itself.
 - **Two-tier command safety guard (`run_command` & `process`):**
-  - *Hard-blocked:* Disk/OS-level wipers (`format`, `diskpart`, `mkfs*`, `dd of=/dev/...`, `shutdown`, etc.) and exact critical system roots (`/`, `C:\`, `~`, `/etc`, `C:\Windows`) in all modes. In jailed modes (`review`, `auto`, `turbo`), also blocks out-of-workspace deletes/moves/redirections, workspace-root wipes (`rm -rf *`, `del *.*`), `.git`/`.env*`/MCP-state modifications, chained `cd` escapes, wrapped/nested shells (`bash -lc`, `cmd /c`, `sudo`/`env`/`timeout`), and encoded PowerShell commands.
+  - *Hard-blocked:* Disk/OS-level wipers (`format`, `diskpart`, `parted`, `fdisk`, `sfdisk`, `wipefs`, `mkfs*`, `dd of=/dev/...`, `shutdown`, `reboot`, etc.) and exact critical system roots (`/`, `C:\`, `~`, `/etc`, `C:\Windows`) in all modes. Disk/system tools can be opted in explicitly via `--allow-system-commands`, `MCP_ALLOW_SYSTEM_COMMANDS=1`, `options.allowSystemCommands: true`, or runtime hotkey `s` (prompts for approval in jailed modes; auto-allowed in `full`; critical root wipes remain hard-blocked). In jailed modes (`review`, `auto`, `turbo`), also blocks out-of-workspace deletes/moves/redirections, workspace-root wipes (`rm -rf *`, `del *.*`), `.git`/`.env*`/MCP-state modifications, chained `cd` escapes, wrapped/nested shells (`bash -lc`, `cmd /c`, `sudo`/`env`/`timeout`), and encoded PowerShell commands.
   - *Approval-escalated (jailed modes):* High-risk but occasionally legitimate dev commands (`git reset --hard`, `git clean -f`, `git push --force`, `rsync --delete`, `robocopy /MIR`, `find -exec rm`, `xargs rm`) prompt for terminal confirmation even in `auto`/`turbo` modes (and are denied automatically in headless mode).
 
 ## Available Tools
@@ -122,6 +122,7 @@ Press while the server is running:
 - `v` — Toggle verbose logs and compact diff previews
 - `m` — Cycle permission mode (`review` → `auto` → `turbo`)
 - `f` — Toggle `full` mode (requires confirmation to enable; instant to disable)
+- `s` — Toggle `allowSystemCommands` for disk/partition/power tools (requires confirmation to enable; instant to disable)
 - `w` — List workspaces and optionally add a new folder at runtime
 - `c` — Copy the public `/mcp` endpoint URL to your clipboard
 - `p` — Mint a new one-time OAuth pairing code (and copy it to your clipboard)
@@ -158,6 +159,7 @@ Copy [`config.example.yaml`](config.example.yaml) to `config.yaml` for a clean, 
 | `--no-activity-log` / `--activity-log` | Toggle real-time per-tool activity log in the server terminal (default: on). |
 | `--no-clipboard` / `--clipboard` | Toggle smart clipboard auto-copy for the `/mcp` URL on boot and the pairing code on `/authorize` (default: on). |
 | `--verbose` / `--no-verbose` | Show compact diffs and command output previews in the terminal log (default: off; press `v` at runtime to toggle, or `d` during `review` approval prompts). |
+| `--allow-system-commands` / `--no-allow-system-commands` | Opt in to disk/partition/power commands (`parted`, `fdisk`, `mkfs*`, `dd of=/dev/...`, `reboot`, etc.); prompts for approval in jailed modes and auto-allows in `full` (default: off; press `s` at runtime to toggle). |
 | `--disable-tools=<list>` | Comma-separated tool names to hide from MCP registration (e.g. `delete_file,move_file`). |
 
 ### Environment Variables
@@ -182,6 +184,7 @@ Bun automatically loads `.env` files in the project root:
 - `MCP_ACTIVITY_LOG=0` — Disable live terminal activity log.
 - `MCP_CLIPBOARD=0` — Disable automatic clipboard copy for the `/mcp` URL and pairing code.
 - `MCP_VERBOSE=1` — Start with verbose terminal logs and diff previews enabled.
+- `MCP_ALLOW_SYSTEM_COMMANDS=1` — Opt in to disk/partition/power commands (`parted`, `fdisk`, `mkfs*`, `dd of=/dev/...`, `reboot`, etc.) with approval prompts in jailed modes (or auto in `full`).
 - `MCP_DISABLE_TOOLS` — Comma-separated tool names to omit from registration.
 - `MCP_TRASH_DIR` — Directory where `delete_file` stores recoverable soft-deleted files (default: `~/.local-dev-mcp/trash`; set `off` or `0` to disable trash and unlink directly).
 - `MCP_CONFIG` — Path to YAML config file (default: `./config.yaml`).
