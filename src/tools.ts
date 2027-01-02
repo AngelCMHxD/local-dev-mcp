@@ -38,6 +38,7 @@ import { ProcessManager } from "./processes.ts";
 import {
   CMD_TIMEOUT_MS,
   DEFAULT_MAX_READ_LINES,
+  FS_WALK_TIMEOUT_MS,
   IGNORED_DIRS,
   MAX_CMD_BUFFER_BYTES,
   MAX_CMD_TIMEOUT_MS,
@@ -307,11 +308,68 @@ async function readSingleFileSlice(
   };
 }
 
+interface ScopedWalkSignal {
+  signal: AbortSignal;
+  isTimedOut: () => boolean;
+  cleanup: () => void;
+}
+
+function createScopedWalkSignal(
+  timeoutMs: number,
+  ...parents: Array<AbortSignal | undefined>
+): ScopedWalkSignal {
+  const controller = new AbortController();
+  let timedOut = false;
+  const onParentAbort = () => {
+    if (!controller.signal.aborted) controller.abort();
+  };
+  const attached: AbortSignal[] = [];
+  for (const parent of parents) {
+    if (!parent) continue;
+    if (parent.aborted) {
+      controller.abort();
+      break;
+    }
+    parent.addEventListener("abort", onParentAbort, { once: true });
+    attached.push(parent);
+  }
+  const timer =
+    !controller.signal.aborted && timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : null;
+  timer?.unref?.();
+
+  return {
+    signal: controller.signal,
+    isTimedOut: () => timedOut,
+    cleanup: () => {
+      if (timer) clearTimeout(timer);
+      for (const parent of attached) {
+        parent.removeEventListener("abort", onParentAbort);
+      }
+    },
+  };
+}
+
+function formatTimeoutLabel(ms: number): string {
+  return ms >= 1000 ? `${Math.round(ms / 1000)}s` : `${ms}ms`;
+}
+
+export interface McpServerOptions {
+  requestSignal?: AbortSignal;
+  fsWalkTimeoutMs?: number;
+}
+
 export function createMcpServer(
   cfg: RuntimeConfig,
   requestApproval: ApprovalFn,
-  processManager: ProcessManager = new ProcessManager()
+  processManager: ProcessManager = new ProcessManager(),
+  options?: McpServerOptions
 ): McpServer {
+  const fsWalkTimeoutMs = options?.fsWalkTimeoutMs ?? FS_WALK_TIMEOUT_MS;
   const wsNames = [...cfg.workspaces.keys()];
   const wsSummary =
     wsNames.length <= 1
@@ -405,92 +463,113 @@ export function createMcpServer(
         }),
         annotations: readAnnotations,
       },
-      async ({ workspace, dir, depth, pattern, maxEntries }) => {
+      async ({ workspace, dir, depth, pattern, maxEntries }, extra) => {
         const t0 = Date.now();
         const target = await resolveExistingPath(cfg, workspace, dir);
         const root = getWorkspaceRoot(cfg, workspace);
-        const [initialMatcher, projectRootIgnored] = await Promise.all([
-          loadInitialGitignore(root, target, cfg.respectGitignore),
-          detectProjectRootIgnoredDirs(root),
-        ]);
-        const effectiveDepth = depth ?? (pattern ? 10 : 1);
-        const patternFilter = compileIncludeFilter(pattern);
-
+        const walkCtl = createScopedWalkSignal(fsWalkTimeoutMs, options?.requestSignal, extra?.mcpReq?.signal);
         const lines: string[] = [];
-        let omitted = 0;
+        let capped = false;
 
-        async function walk(current: string, currentDepth: number, matcher: GitignoreMatcher) {
-          let entries;
-          try {
-            entries = await fs.readdir(current, { withFileTypes: true });
-          } catch (err) {
-            if (currentDepth > 1 && isSkippableFsError(err)) return;
-            throw err;
-          }
-          entries.sort((a, b) => {
-            if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
-            return a.name.localeCompare(b.name);
-          });
+        try {
+          const [initialMatcher, projectRootIgnored] = await Promise.all([
+            loadInitialGitignore(root, target, cfg.respectGitignore),
+            detectProjectRootIgnoredDirs(root),
+          ]);
+          const effectiveDepth = depth ?? (pattern ? 10 : 1);
+          const patternFilter = compileIncludeFilter(pattern);
 
-          const indent = "  ".repeat(currentDepth - 1);
-          const isAtWorkspaceRoot = current === root;
-          for (const e of entries) {
-            const isDir = e.isDirectory();
-            if (e.name === ".git" || (isDir && IGNORED_DIRS.has(e.name))) continue;
-            if (isDir && isAtWorkspaceRoot && projectRootIgnored.has(e.name)) continue;
-            const full = path.join(current, e.name);
-            const relPosix = path.relative(root, full).replace(/\\/g, "/");
-            if (cfg.respectGitignore && !relPosix.startsWith("..") && matcher.isIgnored(relPosix, isDir)) {
-              continue;
+          async function walk(current: string, currentDepth: number, matcher: GitignoreMatcher) {
+            if (walkCtl.signal.aborted || capped) return;
+            let entries;
+            try {
+              entries = await fs.readdir(current, { withFileTypes: true });
+            } catch (err) {
+              if (currentDepth > 1 && isSkippableFsError(err)) return;
+              throw err;
             }
+            if (walkCtl.signal.aborted || capped) return;
+            entries.sort((a, b) => {
+              if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
+              return a.name.localeCompare(b.name);
+            });
 
-            if (patternFilter) {
-              if (isDir) {
-                if (currentDepth < effectiveDepth) {
-                  const childMatcher = cfg.respectGitignore
-                    ? await matcher.extendFromDir(full, root)
-                    : matcher;
-                  await walk(full, currentDepth + 1, childMatcher);
+            const indent = "  ".repeat(currentDepth - 1);
+            const isAtWorkspaceRoot = current === root;
+            for (const e of entries) {
+              if (walkCtl.signal.aborted || capped) break;
+              const isDir = e.isDirectory();
+              if (e.name === ".git" || (isDir && IGNORED_DIRS.has(e.name))) continue;
+              if (isDir && isAtWorkspaceRoot && projectRootIgnored.has(e.name)) continue;
+              const full = path.join(current, e.name);
+              const relPosix = path.relative(root, full).replace(/\\/g, "/");
+              if (cfg.respectGitignore && !relPosix.startsWith("..") && matcher.isIgnored(relPosix, isDir)) {
+                continue;
+              }
+
+              if (patternFilter) {
+                if (isDir) {
+                  if (currentDepth < effectiveDepth) {
+                    const childMatcher = cfg.respectGitignore
+                      ? await matcher.extendFromDir(full, root)
+                      : matcher;
+                    if (walkCtl.signal.aborted || capped) break;
+                    await walk(full, currentDepth + 1, childMatcher);
+                  }
+                  continue;
                 }
+                if (!e.isFile()) continue;
+                if (!patternFilter(relPosix)) continue;
+                if (lines.length >= maxEntries) {
+                  capped = true;
+                  break;
+                }
+                const relFromTarget = path.relative(target, full).replace(/\\/g, "/");
+                lines.push(cfg.compactOutput ? relFromTarget : `[file] ${relFromTarget}`);
                 continue;
               }
-              if (!e.isFile()) continue;
-              if (!patternFilter(relPosix)) continue;
+
               if (lines.length >= maxEntries) {
-                omitted++;
-                continue;
+                capped = true;
+                break;
               }
-              const relFromTarget = path.relative(target, full).replace(/\\/g, "/");
-              lines.push(cfg.compactOutput ? relFromTarget : `[file] ${relFromTarget}`);
-              continue;
-            }
 
-            if (lines.length >= maxEntries) {
-              omitted++;
-              continue;
-            }
+              if (cfg.compactOutput) {
+                lines.push(`${indent}${e.name}${isDir ? "/" : ""}`);
+              } else {
+                lines.push(`${indent}${isDir ? "[dir]" : "[file]"} ${e.name}`);
+              }
 
-            if (cfg.compactOutput) {
-              lines.push(`${indent}${e.name}${isDir ? "/" : ""}`);
-            } else {
-              lines.push(`${indent}${isDir ? "[dir]" : "[file]"} ${e.name}`);
-            }
-
-            if (isDir && currentDepth < effectiveDepth) {
-              const childMatcher = cfg.respectGitignore
-                ? await matcher.extendFromDir(full, root)
-                : matcher;
-              await walk(full, currentDepth + 1, childMatcher);
+              if (isDir && currentDepth < effectiveDepth) {
+                const childMatcher = cfg.respectGitignore
+                  ? await matcher.extendFromDir(full, root)
+                  : matcher;
+                if (walkCtl.signal.aborted || capped) break;
+                await walk(full, currentDepth + 1, childMatcher);
+              }
             }
           }
-        }
 
-        await walk(target, 1, initialMatcher);
-        if (omitted > 0) lines.push(`...[+${omitted} more entries omitted]`);
-        const detail = `${dir} (depth=${effectiveDepth}${pattern ? `, pattern=${pattern}` : ""}, ${lines.length} entries)`;
-        logActivity(cfg, "list_files", detail, t0);
-        const emptyMsg = patternFilter ? "No matching files found." : "(empty directory)";
-        return { content: [{ type: "text", text: truncateText(lines.join("\n") || emptyMsg, cfg.maxOutputChars) }] };
+          await walk(target, 1, initialMatcher);
+
+          const timedOut = walkCtl.isTimedOut();
+          const cancelled = walkCtl.signal.aborted && !timedOut;
+          if (timedOut) {
+            lines.push(`...[stopped: timed out after ${formatTimeoutLabel(fsWalkTimeoutMs)}; narrow with dir or depth]`);
+          } else if (capped) {
+            lines.push(`...[truncated at maxEntries=${maxEntries}; narrow with dir, depth, or pattern]`);
+          }
+          const status = cancelled ? "aborted" : timedOut ? "timed out" : undefined;
+          const detail = `${dir} (depth=${effectiveDepth}${pattern ? `, pattern=${pattern}` : ""}, ${lines.length} entries)`;
+          logActivity(cfg, "list_files", detail, t0, status);
+          if (cancelled) {
+            return { content: [{ type: "text", text: "Listing cancelled." }] };
+          }
+          const emptyMsg = patternFilter ? "No matching files found." : "(empty directory)";
+          return { content: [{ type: "text", text: truncateText(lines.join("\n") || emptyMsg, cfg.maxOutputChars) }] };
+        } finally {
+          walkCtl.cleanup();
+        }
       }
     );
   }
@@ -514,176 +593,205 @@ export function createMcpServer(
         }),
         annotations: readAnnotations,
       },
-      async ({ workspace, pattern, dir, isRegex, include, filesOnly, contextLines, maxResults }) => {
+      async ({ workspace, pattern, dir, isRegex, include, filesOnly, contextLines, maxResults }, extra) => {
         const t0 = Date.now();
         const startDir = await resolveExistingPath(cfg, workspace, dir);
         const root = getWorkspaceRoot(cfg, workspace);
-        const projectRootIgnored = await detectProjectRootIgnoredDirs(root);
-        const policy = getEffectiveWorkspacePolicy(cfg, workspace);
-        const blockSensitiveEnv = policy.mode !== "full";
-        const includeFilter = compileIncludeFilter(include);
-        const regex = isRegex ? new RegExp(pattern, "i") : null;
-        const needle = pattern.toLowerCase();
+        const walkCtl = createScopedWalkSignal(fsWalkTimeoutMs, options?.requestSignal, extra?.mcpReq?.signal);
 
-        const rgResult = await searchWithRipgrep({
-          root,
-          startDir,
-          pattern,
-          isRegex,
-          respectGitignore: cfg.respectGitignore,
-          filesOnly,
-          contextLines,
-          maxResults,
-          blockSensitiveEnv,
-          include,
-          includeFilter,
-          extraRootIgnoredDirs: projectRootIgnored,
-        });
+        try {
+          const projectRootIgnored = await detectProjectRootIgnoredDirs(root);
+          const policy = getEffectiveWorkspacePolicy(cfg, workspace);
+          const blockSensitiveEnv = policy.mode !== "full";
+          const includeFilter = compileIncludeFilter(include);
+          const regex = isRegex ? new RegExp(pattern, "i") : null;
+          const needle = pattern.toLowerCase();
 
-        let grouped: FileHits[] = [];
-        let totalCollected = 0;
+          const rgResult = await searchWithRipgrep({
+            root,
+            startDir,
+            pattern,
+            isRegex,
+            respectGitignore: cfg.respectGitignore,
+            filesOnly,
+            contextLines,
+            maxResults,
+            blockSensitiveEnv,
+            include,
+            includeFilter,
+            extraRootIgnoredDirs: projectRootIgnored,
+            signal: walkCtl.signal,
+            timeoutMs: fsWalkTimeoutMs,
+          });
 
-        async function walk(current: string, matcher: GitignoreMatcher) {
-          if (totalCollected >= maxResults) return;
-          let entries;
-          try {
-            entries = await fs.readdir(current, { withFileTypes: true });
-          } catch (err) {
-            if (current !== startDir && isSkippableFsError(err)) return;
-            throw err;
-          }
-          const isAtWorkspaceRoot = current === root;
-          for (const e of entries) {
-            if (totalCollected >= maxResults) break;
-            const isDir = e.isDirectory();
-            if (e.name === ".git" || (isDir && IGNORED_DIRS.has(e.name))) continue;
-            if (isDir && isAtWorkspaceRoot && projectRootIgnored.has(e.name)) continue;
-            const full = path.join(current, e.name);
-            const relPosix = path.relative(root, full).replace(/\\/g, "/");
+          let grouped: FileHits[] = [];
+          let totalCollected = 0;
 
-            if (cfg.respectGitignore && !relPosix.startsWith("..") && matcher.isIgnored(relPosix, isDir)) {
-              continue;
+          async function walk(current: string, matcher: GitignoreMatcher) {
+            if (walkCtl.signal.aborted || totalCollected >= maxResults) return;
+            let entries;
+            try {
+              entries = await fs.readdir(current, { withFileTypes: true });
+            } catch (err) {
+              if (current !== startDir && isSkippableFsError(err)) return;
+              throw err;
             }
+            if (walkCtl.signal.aborted || totalCollected >= maxResults) return;
+            const isAtWorkspaceRoot = current === root;
+            for (const e of entries) {
+              if (walkCtl.signal.aborted || totalCollected >= maxResults) break;
+              const isDir = e.isDirectory();
+              if (e.name === ".git" || (isDir && IGNORED_DIRS.has(e.name))) continue;
+              if (isDir && isAtWorkspaceRoot && projectRootIgnored.has(e.name)) continue;
+              const full = path.join(current, e.name);
+              const relPosix = path.relative(root, full).replace(/\\/g, "/");
 
-            if (isDir) {
-              const childMatcher = cfg.respectGitignore
-                ? await matcher.extendFromDir(full, root)
-                : matcher;
-              await walk(full, childMatcher);
-            } else if (e.isFile()) {
-              if (blockSensitiveEnv && (isSensitiveEnvFile(e.name) || isSensitiveMcpStateFile(e.name))) continue;
-              if (isBinaryExtension(e.name) || isNoisySearchFile(e.name)) continue;
-              if (includeFilter && !includeFilter(relPosix)) continue;
-
-              let buf: Buffer;
-              try {
-                const stat = await fs.stat(full);
-                if (stat.size > MAX_SEARCH_FILE_BYTES) continue;
-                buf = await fs.readFile(full);
-              } catch (err) {
-                if (isSkippableFsError(err)) continue;
-                throw err;
-              }
-              if (isBinaryBuffer(buf)) continue;
-
-              const text = buf.toString("utf8");
-              const fileLines = text.split(/\r?\n/);
-              const hitIndices: number[] = [];
-
-              for (let i = 0; i < fileLines.length; i++) {
-                const line = fileLines[i]!;
-                const hit = regex ? regex.test(line) : line.toLowerCase().includes(needle);
-                if (hit) {
-                  hitIndices.push(i);
-                  if (!filesOnly && totalCollected + hitIndices.length >= maxResults) break;
-                }
-              }
-
-              if (hitIndices.length === 0) continue;
-
-              if (filesOnly) {
-                grouped.push({ rel: relPosix, totalHits: hitIndices.length, lines: [], flatMatches: [] });
-                totalCollected++;
+              if (cfg.respectGitignore && !relPosix.startsWith("..") && matcher.isIgnored(relPosix, isDir)) {
                 continue;
               }
 
-              totalCollected += hitIndices.length;
-              const hitSet = new Set(hitIndices);
-              const renderedLines: string[] = [];
-              const flatMatches: string[] = [];
+              if (isDir) {
+                const childMatcher = cfg.respectGitignore
+                  ? await matcher.extendFromDir(full, root)
+                  : matcher;
+                if (walkCtl.signal.aborted || totalCollected >= maxResults) break;
+                await walk(full, childMatcher);
+              } else if (e.isFile()) {
+                if (blockSensitiveEnv && (isSensitiveEnvFile(e.name) || isSensitiveMcpStateFile(e.name))) continue;
+                if (isBinaryExtension(e.name) || isNoisySearchFile(e.name)) continue;
+                if (includeFilter && !includeFilter(relPosix)) continue;
 
-              if (contextLines > 0) {
-                const ranges: Array<[number, number]> = [];
-                for (const idx of hitIndices) {
-                  const s = Math.max(0, idx - contextLines);
-                  const end = Math.min(fileLines.length - 1, idx + contextLines);
-                  const prev = ranges[ranges.length - 1];
-                  if (prev && s <= prev[1] + 1) {
-                    prev[1] = Math.max(prev[1], end);
-                  } else {
-                    ranges.push([s, end]);
+                let buf: Buffer;
+                try {
+                  const stat = await fs.stat(full);
+                  if (walkCtl.signal.aborted) break;
+                  if (stat.size > MAX_SEARCH_FILE_BYTES) continue;
+                  buf = await fs.readFile(full);
+                } catch (err) {
+                  if (isSkippableFsError(err)) continue;
+                  throw err;
+                }
+                if (walkCtl.signal.aborted) break;
+                if (isBinaryBuffer(buf)) continue;
+
+                const text = buf.toString("utf8");
+                const fileLines = text.split(/\r?\n/);
+                const hitIndices: number[] = [];
+
+                for (let i = 0; i < fileLines.length; i++) {
+                  const line = fileLines[i]!;
+                  const hit = regex ? regex.test(line) : line.toLowerCase().includes(needle);
+                  if (hit) {
+                    hitIndices.push(i);
+                    if (!filesOnly && totalCollected + hitIndices.length >= maxResults) break;
                   }
                 }
-                for (let r = 0; r < ranges.length; r++) {
-                  if (r > 0) renderedLines.push("  --");
-                  const [s, end] = ranges[r]!;
-                  for (let idx = s; idx <= end; idx++) {
-                    const sep = hitSet.has(idx) ? ":" : "-";
+
+                if (hitIndices.length === 0) continue;
+
+                if (filesOnly) {
+                  grouped.push({ rel: relPosix, totalHits: hitIndices.length, lines: [], flatMatches: [] });
+                  totalCollected++;
+                  continue;
+                }
+
+                totalCollected += hitIndices.length;
+                const hitSet = new Set(hitIndices);
+                const renderedLines: string[] = [];
+                const flatMatches: string[] = [];
+
+                if (contextLines > 0) {
+                  const ranges: Array<[number, number]> = [];
+                  for (const idx of hitIndices) {
+                    const s = Math.max(0, idx - contextLines);
+                    const end = Math.min(fileLines.length - 1, idx + contextLines);
+                    const prev = ranges[ranges.length - 1];
+                    if (prev && s <= prev[1] + 1) {
+                      prev[1] = Math.max(prev[1], end);
+                    } else {
+                      ranges.push([s, end]);
+                    }
+                  }
+                  for (let r = 0; r < ranges.length; r++) {
+                    if (r > 0) renderedLines.push("  --");
+                    const [s, end] = ranges[r]!;
+                    for (let idx = s; idx <= end; idx++) {
+                      const sep = hitSet.has(idx) ? ":" : "-";
+                      const snippet = fileLines[idx]!.trim().slice(0, 160);
+                      renderedLines.push(`  ${idx + 1}${sep} ${snippet}`);
+                      flatMatches.push(`${relPosix}:${idx + 1}${sep} ${snippet}`);
+                    }
+                  }
+                } else {
+                  for (const idx of hitIndices) {
                     const snippet = fileLines[idx]!.trim().slice(0, 160);
-                    renderedLines.push(`  ${idx + 1}${sep} ${snippet}`);
-                    flatMatches.push(`${relPosix}:${idx + 1}${sep} ${snippet}`);
+                    renderedLines.push(`  ${idx + 1}: ${snippet}`);
+                    flatMatches.push(`${relPosix}:${idx + 1}: ${snippet}`);
                   }
                 }
-              } else {
-                for (const idx of hitIndices) {
-                  const snippet = fileLines[idx]!.trim().slice(0, 160);
-                  renderedLines.push(`  ${idx + 1}: ${snippet}`);
-                  flatMatches.push(`${relPosix}:${idx + 1}: ${snippet}`);
-                }
-              }
 
-              grouped.push({
-                rel: relPosix,
-                totalHits: hitIndices.length,
-                lines: renderedLines,
-                flatMatches,
-              });
+                grouped.push({
+                  rel: relPosix,
+                  totalHits: hitIndices.length,
+                  lines: renderedLines,
+                  flatMatches,
+                });
+              }
             }
           }
-        }
 
-        if (rgResult) {
-          grouped = rgResult.grouped;
-          totalCollected = rgResult.totalCollected;
-        } else {
-          const initialMatcher = await loadInitialGitignore(root, startDir, cfg.respectGitignore);
-          await walk(startDir, initialMatcher);
-        }
+          let timedOut = false;
+          let cancelled = false;
+          if (rgResult) {
+            grouped = rgResult.grouped;
+            totalCollected = rgResult.totalCollected;
+            timedOut = Boolean(rgResult.timedOut) || walkCtl.isTimedOut();
+            cancelled = Boolean(rgResult.aborted) && !timedOut;
+          } else {
+            const initialMatcher = await loadInitialGitignore(root, startDir, cfg.respectGitignore);
+            await walk(startDir, initialMatcher);
+            timedOut = walkCtl.isTimedOut();
+            cancelled = walkCtl.signal.aborted && !timedOut;
+          }
 
-        let output: string;
-        if (grouped.length === 0) {
-          output = "No matches found.";
-        } else if (filesOnly) {
-          output = grouped.map((g) => `${g.rel} (${g.totalHits})`).join("\n");
-        } else if (cfg.compactOutput) {
-          output = grouped.map((g) => `${g.rel}:\n${g.lines.join("\n")}`).join("\n");
-        } else {
-          output = grouped.flatMap((g) => g.flatMatches).join("\n");
-        }
+          const status = cancelled ? "aborted" : timedOut ? "timed out" : undefined;
+          logActivity(
+            cfg,
+            "search_files",
+            `"${pattern.slice(0, 32)}" in ${dir}${include ? ` (${include})` : ""} -> ${totalCollected} hit(s)`,
+            t0,
+            status
+          );
 
-        if (totalCollected >= maxResults) {
-          output += `\n...[stopped at ${maxResults} ${filesOnly ? "files" : "matches"}; narrow with dir or include]`;
-        }
+          if (cancelled) {
+            return { content: [{ type: "text", text: "Search cancelled." }] };
+          }
 
-        logActivity(
-          cfg,
-          "search_files",
-          `"${pattern.slice(0, 32)}" in ${dir}${include ? ` (${include})` : ""} -> ${totalCollected} hit(s)`,
-          t0
-        );
-        return {
-          content: [{ type: "text", text: truncateText(output, cfg.maxOutputChars) }],
-        };
+          let output: string;
+          if (grouped.length === 0) {
+            output = timedOut
+              ? `Search timed out after ${formatTimeoutLabel(fsWalkTimeoutMs)}. Narrow the scope with dir or include.`
+              : "No matches found.";
+          } else if (filesOnly) {
+            output = grouped.map((g) => `${g.rel} (${g.totalHits})`).join("\n");
+          } else if (cfg.compactOutput) {
+            output = grouped.map((g) => `${g.rel}:\n${g.lines.join("\n")}`).join("\n");
+          } else {
+            output = grouped.flatMap((g) => g.flatMatches).join("\n");
+          }
+
+          if (timedOut && grouped.length > 0) {
+            output += `\n...[search timed out after ${formatTimeoutLabel(fsWalkTimeoutMs)}; narrow with dir or include]`;
+          } else if (totalCollected >= maxResults) {
+            output += `\n...[stopped at ${maxResults} ${filesOnly ? "files" : "matches"}; narrow with dir or include]`;
+          }
+
+          return {
+            content: [{ type: "text", text: truncateText(output, cfg.maxOutputChars) }],
+          };
+        } finally {
+          walkCtl.cleanup();
+        }
       }
     );
   }

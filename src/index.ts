@@ -86,9 +86,15 @@ async function main() {
   const requireBearerAuth = createBearerAuthMiddleware(cfg.publicUrl, store);
 
   app.post("/mcp", requireBearerAuth, async (req: Request, res: Response) => {
-    const server = createMcpServer(cfg, requestApproval, processManager);
+    const requestAbort = new AbortController();
+    const server = createMcpServer(cfg, requestApproval, processManager, {
+      requestSignal: requestAbort.signal,
+    });
     const transport = new NodeStreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     res.on("close", () => {
+      if (!res.writableEnded) {
+        requestAbort.abort();
+      }
       transport.close();
       server.close();
     });

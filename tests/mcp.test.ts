@@ -56,7 +56,7 @@ import {
   readLargeFileLineSlice,
   truncateText,
 } from "../src/optimize.ts";
-import { createMcpServer, formatBatchReadDetail } from "../src/tools.ts";
+import { createMcpServer, formatBatchReadDetail, type McpServerOptions } from "../src/tools.ts";
 import { computeCompactDiff, formatDiffForTerminal, formatDiffStats } from "../src/diff.ts";
 import { buildRgArgs, buildRipgrepIncludeGlobs, isRipgrepAvailable, searchWithRipgrep } from "../src/ripgrep.ts";
 import { extractCloudflaredUrl, parseTunnelProvider } from "../src/tunnel.ts";
@@ -72,9 +72,10 @@ import type { ApprovalFn, CommandPreset, PermissionMode, RuntimeConfig } from ".
 async function createTestClient(
   cfg: RuntimeConfig,
   processManager?: ProcessManager,
-  approvalFn: ApprovalFn = async () => true
+  approvalFn: ApprovalFn = async () => true,
+  serverOptions?: McpServerOptions
 ) {
-  const server = createMcpServer(cfg, approvalFn, processManager);
+  const server = createMcpServer(cfg, approvalFn, processManager, serverOptions);
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   let nextId = 1;
   const pending = new Map<number, { resolve: (val: any) => void; reject: (err: Error) => void }>();
@@ -3049,6 +3050,117 @@ describe("game-dev/3D support & large text file streaming slices", () => {
     }
     for (const txt of ["level.tscn", "mat.tres", "player.gd", "main.unity", "enemy.prefab", "mesh.obj", "scene.gltf", "stage.usda"]) {
       expect(isBinaryExtension(txt)).toBe(false);
+    }
+  });
+});
+
+describe("bounded filesystem walks & cancellation", () => {
+  test("list_files stops early at maxEntries in both tree and pattern modes", async () => {
+    const tmpRoot = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "mcp-walk-cap-")));
+    try {
+      await fs.mkdir(path.join(tmpRoot, "a"), { recursive: true });
+      await fs.mkdir(path.join(tmpRoot, "b"), { recursive: true });
+      await fs.writeFile(path.join(tmpRoot, "a", "f1.ts"), "export const a = 1;\n");
+      await fs.writeFile(path.join(tmpRoot, "a", "f2.ts"), "export const b = 2;\n");
+      await fs.writeFile(path.join(tmpRoot, "b", "f3.ts"), "export const c = 3;\n");
+      await fs.writeFile(path.join(tmpRoot, "b", "f4.ts"), "export const d = 4;\n");
+
+      const cfg: RuntimeConfig = {
+        port: 3456,
+        publicUrl: "https://example.com",
+        workspaces: new Map([["app", tmpRoot]]),
+        defaultWorkspace: "app",
+        mode: "turbo",
+        presets: new Set(),
+        browserPrompts: false,
+        headless: true,
+        maxOutputChars: 24_000,
+        maxReadLines: 400,
+        respectGitignore: true,
+        stripAnsi: true,
+        compactOutput: true,
+        activityLog: false,
+        verboseLog: false,
+        clipboard: false,
+        disabledTools: new Set(),
+      };
+
+      const client = await createTestClient(cfg);
+      try {
+        const treeRes = (await client.callTool("list_files", { depth: 3, maxEntries: 2 })).content[0].text as string;
+        expect(treeRes).toContain("truncated at maxEntries=2");
+
+        const patRes = (await client.callTool("list_files", { pattern: "*.ts", maxEntries: 2 })).content[0].text as string;
+        expect(patRes).toContain("truncated at maxEntries=2");
+        const matchedLines = patRes.split("\n").filter((l) => l.endsWith(".ts"));
+        expect(matchedLines.length).toBe(2);
+      } finally {
+        await client.close();
+      }
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("list_files, search_files, and searchWithRipgrep respect requestSignal cancellation", async () => {
+    const tmpRoot = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "mcp-walk-abort-")));
+    try {
+      await fs.writeFile(path.join(tmpRoot, "hello.ts"), "const needle = 'hello';\n");
+
+      const aborted = new AbortController();
+      aborted.abort();
+
+      const rgAborted = await searchWithRipgrep({
+        root: tmpRoot,
+        startDir: tmpRoot,
+        pattern: "needle",
+        isRegex: false,
+        respectGitignore: true,
+        filesOnly: false,
+        contextLines: 0,
+        maxResults: 10,
+        blockSensitiveEnv: true,
+        includeFilter: null,
+        signal: aborted.signal,
+      });
+      expect(rgAborted).not.toBeNull();
+      expect(rgAborted!.aborted).toBe(true);
+      expect(rgAborted!.grouped).toEqual([]);
+
+      const cfg: RuntimeConfig = {
+        port: 3456,
+        publicUrl: "https://example.com",
+        workspaces: new Map([["app", tmpRoot]]),
+        defaultWorkspace: "app",
+        mode: "turbo",
+        presets: new Set(),
+        browserPrompts: false,
+        headless: true,
+        maxOutputChars: 24_000,
+        maxReadLines: 400,
+        respectGitignore: true,
+        stripAnsi: true,
+        compactOutput: true,
+        activityLog: false,
+        verboseLog: false,
+        clipboard: false,
+        disabledTools: new Set(),
+      };
+
+      const client = await createTestClient(cfg, undefined, async () => true, {
+        requestSignal: aborted.signal,
+      });
+      try {
+        const listRes = (await client.callTool("list_files", { depth: 2 })).content[0].text as string;
+        expect(listRes).toBe("Listing cancelled.");
+
+        const searchRes = (await client.callTool("search_files", { pattern: "needle" })).content[0].text as string;
+        expect(searchRes).toBe("Search cancelled.");
+      } finally {
+        await client.close();
+      }
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
     }
   });
 });
